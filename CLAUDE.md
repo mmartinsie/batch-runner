@@ -65,8 +65,14 @@ takes the item.
 - Every API call has a hard timeout. Without it, a stuck call renews its lease forever.
 
 **Retries.** Temporary failures (timeout, rate limit, 5xx): 5 attempts at most, with
-exponential backoff and jitter. Bad input: no retry. A crash counts as an attempt, so an
+exponential backoff and jitter: 1, 2, 4 and 8 minutes, each reduced by up to half. The
+times are configurable. An unexpected error is retried too, and logged with its traceback.
+Bad input: no retry. A crash counts as an attempt, so an
 item that always kills the worker does not block the run.
+
+- Known weak point: five attempts cover only 7.5 to 15 minutes, so a longer API outage can
+  push the run over 0.5%. Not in the code. DESIGN.md describes the next improvement (pause
+  all claims while most calls fail) and the recovery (`retry-failed`).
 
 **API limit.** The database enforces it: a worker can take an item only if fewer than 200
 items are `running` across all runs. The check and the claim are one serialized step, so
@@ -85,7 +91,8 @@ and the list of failed items with the reason. We write the manifest first and se
 notification after. The notification is retried until it is accepted, so it can arrive
 twice: `run_id` lets the consumer ignore the second one.
 
-**Wrong without failing.** An empty or invalid output is a failure, not a success. Then
+**Wrong without failing.** An empty or invalid output is a failure, not a success. An empty
+output is retried, with the reason `empty_output`. If it stays empty, the item fails. Then
 3,000 empty outputs are 5% of the run, which is over the limit: we alert as soon as it is
 passed, and the run ends as `failed`.
 Later: compare each run with the previous one (output size, duration, failure reasons).
