@@ -62,6 +62,11 @@ takes the item.
   key, in case the API supports it.
 - On SIGTERM, a worker drains: it stops taking items, finishes the ones it has and keeps
   renewing their leases. The grace period (330 seconds) is longer than the slowest item.
+- A recovered item can run again at once: we only need the result. The old call may still
+  be in progress, and the idempotency key covers that if the API supports it.
+- Each start of a worker gets a random id, so it cannot be confused with a dead one.
+- Leases use the clock of each worker. DESIGN.md: in production, use the clock of Postgres,
+  so that machines with different clocks agree.
 - Every API call has a hard timeout. Without it, a stuck call renews its lease forever.
 
 **Retries.** Temporary failures (timeout, rate limit, 5xx): 5 attempts at most, with
