@@ -181,10 +181,13 @@ def test_drain_finishes_current_items_and_takes_no_new_ones(
     assert counts[ItemState.PENDING] == 3
 
 
-def test_broken_slot_stops_the_worker_with_an_error(caplog: pytest.LogCaptureFixture) -> None:
-    def open_store() -> Store:
-        raise OSError("disk is gone")
+def test_broken_slot_stops_the_worker_with_an_error(
+    db_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class BrokenStore(Store):
+        def claim_item(self, *args: object, **kwargs: object) -> ClaimedItem | None:
+            raise OSError("disk is gone")
 
     with pytest.raises(OSError, match="disk is gone"):
-        run_slots(open_store, lambda *_: "result", Event(), slots=2)
-    assert "slot_broken" in caplog.text
+        run_slots(lambda: BrokenStore(db_path), lambda *_: "result", Event(), slots=2)
+    assert "thread_broken" in caplog.text

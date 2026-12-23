@@ -1,14 +1,19 @@
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import Queue
 from random import Random
-from threading import Barrier
+from threading import Barrier, Event
+
+import pytest
 
 from batch_runner.model import ItemState
+from batch_runner.processing import Processor
 from batch_runner.store import ItemStatus, RecoveredItem, Store
-from batch_runner.worker import WorkerSettings, process_next
+from batch_runner.worker import Clock, WorkerSettings, process_next, run_worker
 
 NOW = 1_000.0
 LEASE = 120.0
@@ -119,3 +124,104 @@ def test_item_survives_a_killed_worker_process(store: Store, db_path: Path) -> N
     assert store.item_status("r1", "a") == ItemStatus(
         ItemState.SUCCEEDED, attempts=2, output="result", failure_reason=None
     )
+
+
+def test_renewal_cannot_take_an_item_back(store: Store) -> None:
+    store.create_run("r1", {"a": ""}, NOW)
+    claim(store, "w1", NOW)
+    store.recover_expired(EXPIRED, max_attempts=5)
+    assert store.renew_leases(["w1"], EXPIRED, LEASE) == 0
+
+    claim(store, "w2", EXPIRED)
+    assert store.renew_leases(["w1"], EXPIRED + 60, LEASE) == 0
+    # The lease of w2 still ends at its own time.
+    assert len(store.recover_expired(EXPIRED + LEASE, max_attempts=5)) == 1
+
+
+ONE_SLOT = WorkerSettings(
+    slots=1, poll_seconds=0.001, lease_seconds=LEASE, heartbeat_seconds=0.001
+)
+
+
+def run_one_slot(
+    open_store: Callable[[], Store],
+    processor: Processor,
+    stop: Event,
+    clock: Clock = lambda: NOW,
+) -> None:
+    run_worker(open_store, processor, "w1", ONE_SLOT, clock, Random(1), stop)
+
+
+@pytest.mark.parametrize("draining", [False, True], ids=["normal", "draining"])
+def test_call_longer_than_the_lease_keeps_its_item(
+    store: Store, db_path: Path, draining: bool
+) -> None:
+    store.create_run("r1", {"a": ""}, NOW)
+    now = NOW
+    stop = Event()
+    renewed_at: Queue[float] = Queue()
+
+    class WatchedStore(Store):
+        def renew_leases(self, worker_ids, now, lease_seconds):  # type: ignore[no-untyped-def]
+            count = super().renew_leases(worker_ids, now, lease_seconds)
+            renewed_at.put(now)
+            return count
+
+    def slow_call(item_input: str, key: str) -> str:
+        nonlocal now
+        if draining:
+            stop.set()
+        try:
+            for _ in range(5):  # 5 minutes, with a lease of 2
+                now += 60
+                # Wait for a heartbeat at the new time, but not forever.
+                assert any(renewed_at.get(timeout=5) == now for _ in range(1_000))
+            return "result"
+        finally:
+            stop.set()
+
+    run_one_slot(lambda: WatchedStore(db_path), slow_call, stop, clock=lambda: now)
+    assert store.item_status("r1", "a") == ItemStatus(
+        ItemState.SUCCEEDED, attempts=1, output="result", failure_reason=None
+    )
+
+
+def test_running_worker_picks_up_the_item_of_a_dead_one(
+    store: Store, db_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store.create_run("r1", {"a": ""}, NOW)
+    # The dead worker had the same name, as after a restart.
+    claim(store, "w1-0", NOW)
+    stop = Event()
+
+    def processor(item_input: str, key: str) -> str:
+        stop.set()
+        return "result"
+
+    run_one_slot(lambda: Store(db_path), processor, stop, clock=lambda: EXPIRED)
+    assert store.item_status("r1", "a").state is ItemState.SUCCEEDED
+    assert "reason=lease_expired" in caplog.text
+
+
+def test_each_start_of_a_worker_uses_a_new_id(db_path: Path) -> None:
+    seen: list[str] = []
+
+    class WatchedStore(Store):
+        def renew_leases(self, worker_ids, now, lease_seconds):  # type: ignore[no-untyped-def]
+            seen.extend(worker_ids)
+            return super().renew_leases(worker_ids, now, lease_seconds)
+
+    for _ in range(2):
+        stop = Event()
+        stop.set()  # one heartbeat, and then the worker ends
+        run_one_slot(lambda: WatchedStore(db_path), lambda *_: "", stop)
+    assert len(set(seen)) == 2
+
+
+def test_broken_heartbeat_stops_the_worker_with_an_error(db_path: Path) -> None:
+    class BrokenStore(Store):
+        def renew_leases(self, *args: object) -> int:
+            raise OSError("disk is gone")
+
+    with pytest.raises(OSError, match="disk is gone"):
+        run_one_slot(lambda: BrokenStore(db_path), lambda *_: "", Event())

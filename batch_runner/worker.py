@@ -2,11 +2,15 @@
 
 import logging
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import closing
 from dataclasses import dataclass, field
+from functools import partial
 from random import Random
 from threading import Event
+from uuid import uuid4
 
+from batch_runner.model import ItemState
 from batch_runner.processing import BadInputError, Processor, TemporaryError
 from batch_runner.retry import RetryPolicy, next_attempt_at
 from batch_runner.store import ClaimedItem, LeaseLost, Store
@@ -25,13 +29,15 @@ class WorkerSettings:
     # running calls that we no longer count.
     max_running: int = 190
     lease_seconds: float = 120.0
+    # A lease survives three missed heartbeats.
+    heartbeat_seconds: float = 30.0
     retry: RetryPolicy = field(default_factory=RetryPolicy)
 
 
 def run_worker(
     open_store: Callable[[], Store],
     processor: Processor,
-    worker_id: str,
+    worker_name: str,
     settings: WorkerSettings,
     clock: Clock,
     rng: Random,
@@ -40,31 +46,65 @@ def run_worker(
     """Process items in parallel slots until `stop` is set, then drain.
 
     Draining means that no slot takes a new item, and every slot finishes the one it has.
-    If a slot breaks, the worker drains and raises the error, so that the platform
+    If a thread breaks, the worker drains and raises the error, so that the platform
     restarts it. Otherwise it would go on with fewer slots and nobody would notice.
     """
+    # The random part separates this process from a dead one with the same name. Without
+    # it, a restarted worker would renew the leases of items that nobody is processing.
+    worker_id = f"{worker_name}-{uuid4().hex[:8]}"
+    slot_ids = [f"{worker_id}-{slot}" for slot in range(settings.slots)]
+    slots_ended = Event()
 
-    def run_slot(slot: int) -> None:
-        slot_id = f"{worker_id}-{slot}"
+    def run_slot(store: Store, slot_id: str) -> None:
+        while not stop.is_set():
+            if not process_next(store, processor, slot_id, settings, clock, rng):
+                stop.wait(settings.poll_seconds)
+
+    def run_heartbeat(store: Store) -> None:
+        # Ends with the last slot, not with `stop`: a drain can take longer than a lease.
+        while True:
+            _heartbeat(store, slot_ids, settings, clock())
+            if slots_ended.wait(settings.heartbeat_seconds):
+                return
+
+    def run_thread(thread_name: str, work: Callable[[Store], None]) -> None:
         try:
-            store = open_store()
-            try:
-                while not stop.is_set():
-                    if not process_next(
-                        store, processor, slot_id, settings, clock, rng
-                    ):
-                        stop.wait(settings.poll_seconds)
-            finally:
-                store.close()
+            with closing(open_store()) as store:
+                work(store)
         except Exception:
-            logger.exception("slot_broken slot=%s", slot_id)
+            logger.exception("thread_broken name=%s", thread_name)
             stop.set()
             raise
 
-    with ThreadPoolExecutor(max_workers=settings.slots) as pool:
-        futures = [pool.submit(run_slot, slot) for slot in range(settings.slots)]
-    for future in futures:
-        future.result()  # raises the error of a broken slot
+    with ThreadPoolExecutor(max_workers=settings.slots + 1) as pool:
+        heartbeat = pool.submit(run_thread, f"{worker_id}-heartbeat", run_heartbeat)
+        slots = [
+            pool.submit(run_thread, slot_id, partial(run_slot, slot_id=slot_id))
+            for slot_id in slot_ids
+        ]
+        try:
+            wait(slots)
+        finally:
+            # Also after an interruption such as Ctrl+C. Otherwise the threads never end.
+            stop.set()
+            slots_ended.set()
+    for future in (heartbeat, *slots):
+        future.result()  # raises the error of a broken thread
+
+
+def _heartbeat(
+    store: Store, slot_ids: list[str], settings: WorkerSettings, now: float
+) -> None:
+    # Renew first: after a pause (a laptop that slept), this worker keeps its own items.
+    store.renew_leases(slot_ids, now, settings.lease_seconds)
+    for item in store.recover_expired(now, settings.retry.max_attempts):
+        logger.warning(
+            "attempt_failed run=%s item=%s attempt=%d reason=lease_expired final=%s",
+            item.run_id,
+            item.item_id,
+            item.attempt,
+            item.state is ItemState.FAILED,
+        )
 
 
 def process_next(

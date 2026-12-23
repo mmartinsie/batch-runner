@@ -4,7 +4,7 @@ The caller always passes the current time (seconds), so tests never wait.
 """
 
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -214,6 +214,20 @@ class Store:
                 f"{claim.worker_id} lost {claim.run_id}/{claim.item_id}"
                 f" (attempt {claim.attempt})"
             )
+
+    def renew_leases(
+        self, worker_ids: Sequence[str], now: float, lease_seconds: float
+    ) -> int:
+        """Extend the leases that these workers still hold. Return how many."""
+        # The owner is part of the condition, so an item that another worker took in the
+        # meantime is not affected.
+        marks = ", ".join("?" * len(worker_ids))
+        cursor = self._db.execute(
+            "UPDATE items SET lease_expires_at = ?"
+            f" WHERE state = ? AND lease_owner IN ({marks})",
+            (now + lease_seconds, ItemState.RUNNING, *worker_ids),
+        )
+        return cursor.rowcount
 
     def recover_expired(self, now: float, max_attempts: int) -> list[RecoveredItem]:
         """Take the items with an expired lease away from their workers.
