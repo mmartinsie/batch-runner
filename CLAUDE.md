@@ -88,12 +88,17 @@ the old call, so production uses a limit a little under 200.
 Any worker can pick up a run that is `finalizing` or not yet notified, so a crash here
 does not leave downstream waiting. Every step is safe to repeat.
 - If failures pass 0.5% during the run, alert immediately but finish the remaining items.
+  `alerted_at` on the run keeps the alert to one. DESIGN.md: a crash between that update
+  and the log loses the alert, so in production the alert comes from metrics.
+- A drain also stops the finisher. Another worker, or the next start, continues from the
+  saved state.
 - At most 0.5% failed (300 of 60,000): `completed`. The downstream step can start.
 - More than 0.5%: `failed`. The downstream step does not start and a person decides.
 
 **Downstream.** It receives a manifest: run id, status, totals, location of the outputs,
 and the list of failed items with the reason. We write the manifest first and send the
-notification after. The notification is retried until it is accepted, so it can arrive
+notification after. A `failed` run is notified too: downstream checks the status and does
+not start. The notification is retried until it is accepted, so it can arrive
 twice: `run_id` lets the consumer ignore the second one.
 
 **Wrong without failing.** An empty or invalid output is a failure, not a success. An empty
