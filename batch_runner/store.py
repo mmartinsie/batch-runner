@@ -42,6 +42,10 @@ class RunConflict(Exception):
     """The run already exists with different items."""
 
 
+class LeaseLost(Exception):
+    """The worker no longer holds the item, so its result must not count."""
+
+
 @dataclass(frozen=True)
 class ClaimedItem:
     run_id: str
@@ -50,6 +54,14 @@ class ClaimedItem:
     worker_id: str
     # With worker_id, this identifies one claim: a worker can claim the same item twice.
     attempt: int
+
+
+@dataclass(frozen=True)
+class ItemStatus:
+    state: ItemState
+    attempts: int
+    output: str | None
+    failure_reason: str | None
 
 
 class Store:
@@ -148,6 +160,84 @@ class Store:
                 worker_id=worker_id,
                 attempt=attempt,
             )
+
+    def save_success(self, claim: ClaimedItem, output: str) -> None:
+        self._end_claim(
+            claim,
+            "state = ?, output = ?, failure_reason = NULL",
+            (ItemState.SUCCEEDED, output),
+        )
+
+    def schedule_retry(
+        self, claim: ClaimedItem, reason: str, next_attempt_at: float
+    ) -> None:
+        self._end_claim(
+            claim,
+            "state = ?, failure_reason = ?, next_attempt_at = ?",
+            (ItemState.PENDING, reason, next_attempt_at),
+        )
+
+    def mark_failed(self, claim: ClaimedItem, reason: str) -> None:
+        self._end_claim(
+            claim, "state = ?, failure_reason = ?", (ItemState.FAILED, reason)
+        )
+
+    def _end_claim(
+        self, claim: ClaimedItem, changes: str, values: tuple[str | float, ...]
+    ) -> None:
+        # The check and the change are one statement, so nobody can take the item in
+        # between. We do not check the expiry time: if the lease expired but nobody took
+        # the item, the result is still good, and rejecting it would repeat the call.
+        cursor = self._db.execute(
+            f"UPDATE items SET {changes}, lease_owner = NULL, lease_expires_at = NULL"
+            " WHERE run_id = ? AND item_id = ?"
+            " AND state = ? AND lease_owner = ? AND attempts = ?",
+            (
+                *values,
+                claim.run_id,
+                claim.item_id,
+                ItemState.RUNNING,
+                claim.worker_id,
+                claim.attempt,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise LeaseLost(
+                f"{claim.worker_id} lost {claim.run_id}/{claim.item_id}"
+                f" (attempt {claim.attempt})"
+            )
+
+    def start_finalizing(self, run_id: str) -> bool:
+        """Move the run to finalizing if all its items ended. Return True if it moved."""
+        self.run_state(run_id)  # an unknown run is an error, not "not ready yet"
+        cursor = self._db.execute(
+            "UPDATE runs SET state = ? WHERE run_id = ? AND state = ?"
+            " AND NOT EXISTS (SELECT 1 FROM items"
+            " WHERE items.run_id = runs.run_id AND items.state IN (?, ?))",
+            (
+                RunState.FINALIZING,
+                run_id,
+                RunState.RUNNING,
+                ItemState.PENDING,
+                ItemState.RUNNING,
+            ),
+        )
+        return cursor.rowcount == 1
+
+    def item_status(self, run_id: str, item_id: str) -> ItemStatus:
+        row = self._db.execute(
+            "SELECT state, attempts, output, failure_reason FROM items"
+            " WHERE run_id = ? AND item_id = ?",
+            (run_id, item_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"item {run_id}/{item_id} does not exist")
+        return ItemStatus(
+            state=ItemState(row["state"]),
+            attempts=row["attempts"],
+            output=row["output"],
+            failure_reason=row["failure_reason"],
+        )
 
     def run_state(self, run_id: str) -> RunState:
         row = self._db.execute(

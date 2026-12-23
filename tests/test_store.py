@@ -1,13 +1,14 @@
 import shutil
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
 
 import pytest
 
 from batch_runner.model import ItemState, RunState
-from batch_runner.store import ClaimedItem, RunConflict, Store
+from batch_runner.store import ClaimedItem, ItemStatus, LeaseLost, RunConflict, Store
 
 NOW = 1_000.0
 
@@ -36,6 +37,12 @@ def claim(
     store: Store, worker_id: str = "w1", now: float = NOW, max_running: int = 200
 ) -> ClaimedItem | None:
     return store.claim_item(worker_id, now, lease_seconds=120, max_running=max_running)
+
+
+def must_claim(store: Store, worker_id: str = "w1", now: float = NOW) -> ClaimedItem:
+    item = claim(store, worker_id, now)
+    assert item is not None
+    return item
 
 
 def test_claim_returns_the_item_and_starts_the_run(store: Store) -> None:
@@ -119,3 +126,87 @@ def test_state_survives_a_restart(db_path: Path) -> None:
     assert after.count_items("r1")[ItemState.RUNNING] == 1
     assert after.count_items("r1")[ItemState.PENDING] == 1
     after.close()
+
+
+def test_success_stores_the_output_and_frees_the_slot(store: Store) -> None:
+    store.create_run("r1", {"a": "", "b": ""}, NOW)
+    item = must_claim(store)
+    assert claim(store, max_running=1) is None
+
+    store.save_success(item, "result")
+
+    assert store.item_status("r1", item.item_id) == ItemStatus(
+        ItemState.SUCCEEDED, attempts=1, output="result", failure_reason=None
+    )
+    assert claim(store, max_running=1) is not None
+
+
+def test_retry_waits_until_its_time_and_keeps_the_reason(store: Store) -> None:
+    store.create_run("r1", {"a": ""}, NOW)
+    store.schedule_retry(must_claim(store), "timeout", next_attempt_at=NOW + 10)
+
+    assert store.item_status("r1", "a") == ItemStatus(
+        ItemState.PENDING, attempts=1, output=None, failure_reason="timeout"
+    )
+    assert claim(store, now=NOW + 9) is None
+    assert must_claim(store, now=NOW + 10).attempt == 2
+
+
+def test_failed_item_is_never_claimed_again(store: Store) -> None:
+    store.create_run("r1", {"a": ""}, NOW)
+    store.mark_failed(must_claim(store), "bad input")
+
+    assert store.item_status("r1", "a") == ItemStatus(
+        ItemState.FAILED, attempts=1, output=None, failure_reason="bad input"
+    )
+    assert claim(store, now=NOW + 1_000_000) is None
+
+
+@pytest.mark.parametrize(
+    "end_claim",
+    [
+        lambda store, item: store.save_success(item, "late"),
+        lambda store, item: store.schedule_retry(item, "late", NOW),
+        lambda store, item: store.mark_failed(item, "late"),
+    ],
+    ids=["save_success", "schedule_retry", "mark_failed"],
+)
+def test_only_the_current_claim_can_change_the_item(
+    store: Store, end_claim: Callable[[Store, ClaimedItem], None]
+) -> None:
+    store.create_run("r1", {"a": ""}, NOW)
+    old = must_claim(store, "w1")
+    store.schedule_retry(old, "timeout", next_attempt_at=NOW)
+    current = must_claim(store, "w1")
+    before = store.item_status("r1", "a")
+
+    # The same worker with its old claim, and another worker with the right attempt.
+    for wrong in (old, replace(current, worker_id="w2")):
+        with pytest.raises(LeaseLost):
+            end_claim(store, wrong)
+    assert store.item_status("r1", "a") == before
+
+    store.save_success(current, "result")
+    with pytest.raises(LeaseLost):
+        end_claim(store, current)
+    assert store.item_status("r1", "a").output == "result"
+
+
+def test_run_is_finalized_once_and_only_when_all_items_ended(store: Store) -> None:
+    store.create_run("r1", {"a": "", "b": ""}, NOW)
+    first = must_claim(store)
+    store.save_success(first, "result")
+    assert store.start_finalizing("r1") is False  # one item is pending
+
+    second = must_claim(store)
+    assert store.start_finalizing("r1") is False  # one item is running
+
+    store.mark_failed(second, "bad input")
+    assert store.start_finalizing("r1") is True
+    assert store.run_state("r1") is RunState.FINALIZING
+    assert store.start_finalizing("r1") is False
+
+
+def test_finalizing_an_unknown_run_is_an_error(store: Store) -> None:
+    with pytest.raises(KeyError):
+        store.start_finalizing("missing")
