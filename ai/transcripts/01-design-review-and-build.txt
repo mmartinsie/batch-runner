@@ -1,0 +1,1778 @@
+
+❯ <ide_opened_file>The user opened the file
+  /home/mmartinsie/batch-runner/CLAUDE.md in the IDE. This may or may not be
+  related to the current task.</ide_opened_file>
+
+❯ Read the PDF and CLAUDE.md. Don't write code yet. Tell me the three weakest
+  points of the design and how you would fix each one.
+
+  Searched for 1 pattern, read 2 files (ctrl+o to expand)
+
+● The lease and the conditional save are solid. The weakest parts are deploys,
+  the end of the run, and what happens after a run fails.
+
+  1. A deploy can break the 200-call limit and repeat work
+
+  - SIGTERM: the worker releases its items at once, but their API calls may
+    still be running. Another worker takes the same items and calls again. That
+    causes duplicate calls on every deploy, and possibly more than 200 at once.
+  - Worker slots: 10 × 20 is only a deployment setting. Even with maxSurge: 0,
+    Kubernetes can start a new pod while the old one is still terminating.
+
+  Fix:
+  - Drain on SIGTERM: stop taking items, finish the current ones and keep
+    renewing their leases. Set the grace period above the 5-minute maximum, for
+    example 330 seconds.
+  - Enforce the limit in the database: take an item only if fewer than 200 are
+    running across all runs, with the check and the claim in one serialized
+    step.
+  - Add a hard timeout per call: without one, a stuck call renews its lease
+    forever and the run never ends.
+
+  Alternative: use the Recreate strategy and keep fixed slots. It is simpler,
+  but processing pauses on each deploy, and a wrong replica count still breaks
+  the limit.
+
+  Remaining risk: after a hard crash, the API may still be running the old call.
+  Using 190 slots leaves some margin.
+
+  2. A crash at the end of the run can leave downstream waiting forever
+
+  The run becomes completed, then we write the manifest, then we notify. If the
+  process dies between those steps, no item is left to trigger the rest. The
+  design says the notification is retried, but not where that pending work is
+  stored or who picks it up.
+
+  Fix:
+  - Add a finalizing state: running -> finalizing -> completed or failed.
+  - Save notified_at separately. Any worker can pick up a run that is finalizing
+    or not yet notified.
+  - Make each step safe to repeat: same manifest path, same content, same
+    run_id.
+
+  Alternative: downstream polls the run status. This removes the notification,
+  but makes downstream depend on our API or database.
+
+  3. A failed run has no way forward
+
+  - No next step: "a person decides" has no action behind it. With 301 failures,
+    the only option is a new 13-hour run.
+  - This could happen often: about 2% of items fail and the limit is 0.5%. If
+    more than a quarter of those failures are bad input, every run fails,
+    however well retries work.
+  - The rules conflict: one section ends the run when no items are left, while
+    another says it "stops there" when it passes the limit.
+
+  Fix:
+  - Add two operator commands: retry-failed, which reopens only the failed items
+    in the same run, and accept, which records who approved it and why.
+  - When the limit is passed, alert immediately but finish the remaining items,
+    so that retry-failed has little left to do.
+  - Notifications then need run_id plus a revision number. Otherwise, downstream
+    would ignore the success that follows a failure.
+
+  Alternative: stop early to save API calls. This suits a systemic fault, such
+  as 3,000 empty outputs, but leaves more work to resume. A later version could
+  pause the run when the failure rate rises suddenly.
+
+  Decisions for you
+
+  1. Do you accept drain plus the database limit?
+  2. Do you accept finalizing plus notified_at?
+  3. Should the run finish or stop when it passes 0.5%? I recommend finishing.
+
+  For the 2-hour slice, I would build 1 and 2, plus retry-failed if time allows.
+  accept can stay in DESIGN.md.
+
+  Before you continue: this session started in your home folder, so it loaded
+  memory notes from your other projects. The brief asks for a transcript with
+  only this work, so I suggest continuing in a new session opened in
+  batch-runner. Keep this transcript too, and check it for personal data before
+  you send it.
+
+❯ 1. Yes using the Drain and the limit on the database.
+  2. Yes creating and using both states.
+  3. Finish the run and create an alert when it passes 0.5%
+
+● I'll record these decisions in CLAUDE.md first, so the draft no longer
+  contradicts them. Then I'll show you the plan for step 1.
+
+● Update(CLAUDE.md)
+  ⎿  Added 2 lines, removed 1 line
+      47 
+      48  **State.** All state is in a database, never only in memory. SQ
+          Lite on the laptop,
+      49  Postgres in production.
+      50 -- Run: `requested` -> `running` -> `completed` or `failed`.    
+      50 +- Run: `requested` -> `running` -> `finalizing` -> `completed` 
+         +or `failed`. A separate                                        
+      51 +  `notified_at` time records when downstream accepted the notif
+         +ication.                                                       
+      52  - Item: `pending` -> `running` -> `succeeded` or `failed`. A re
+          try returns the item to
+      53    `pending` with a time for the next attempt.
+      54 
+
+● Update(CLAUDE.md)
+  ⎿  Added 3 lines, removed 1 line
+      60    the lease.
+      61  - The API call can happen twice after a crash. We send `run_id/
+          item_id` as an idempotency
+      62    key, in case the API supports it.
+      63 -- On SIGTERM, a worker stops taking items and releases the ones
+         - it has.                                                       
+      63 +- On SIGTERM, a worker drains: it stops taking items, finishes 
+         +the ones it has and keeps                                      
+      64 +  renewing their leases. The grace period (330 seconds) is long
+         +er than the slowest item.                                      
+      65 +- Every API call has a hard timeout. Without it, a stuck call r
+         +enews its lease forever.                                       
+      66 
+      67  **Retries.** Temporary failures (timeout, rate limit, 5xx): 5 a
+          ttempts at most, with
+      68  exponential backoff and jitter. Bad input: no retry. A crash co
+          unts as an attempt, so an
+
+● Update(CLAUDE.md)
+  ⎿  Added 4 lines, removed 2 lines
+      68  exponential backoff and jitter. Bad input: no retry. A crash co
+          unts as an attempt, so an
+      69  item that always kills the worker does not block the run.
+      70 
+      71 -**API limit.** The total number of worker slots is 200 at most 
+         -(for example, 10 workers                                       
+      72 -with 20 slots). A deploy must not start extra workers before th
+         -e old ones stop.                                               
+      71 +**API limit.** The database enforces it: a worker can take an i
+         +tem only if fewer than 200                                     
+      72 +items are `running` across all runs. The check and the claim ar
+         +e one serialized step, so                                      
+      73 +the number of workers does not matter. After a hard crash the A
+         +PI may still be running                                        
+      74 +the old call, so production uses a limit a little under 200.   
+      75 
+      76  **End of the run.** The run ends when no item is `pending` or `
+          running`.
+      77  - At most 0.5% failed (300 of 60,000): `completed`. The downstr
+          eam step can start.
+
+● Update(CLAUDE.md)
+  ⎿  Added 4 lines, removed 1 line
+      73  the number of workers does not matter. After a hard crash the A
+          PI may still be running
+      74  the old call, so production uses a limit a little under 200.
+      75 
+      76 -**End of the run.** The run ends when no item is `pending` or `
+         -running`.                                                      
+      76 +**End of the run.** When no item is `pending` or `running`, the
+         + run moves to `finalizing`.                                    
+      77 +Any worker can pick up a run that is `finalizing` or not yet no
+         +tified, so a crash here                                        
+      78 +does not leave downstream waiting. Every step is safe to repeat
+         +.                                                              
+      79 +- If failures pass 0.5% during the run, alert immediately but f
+         +inish the remaining items.                                     
+      80  - At most 0.5% failed (300 of 60,000): `completed`. The downstr
+          eam step can start.
+      81  - More than 0.5%: `failed`. The downstream step does not start
+          and a person decides.
+      82 
+
+● Update(CLAUDE.md)
+  ⎿  Added 2 lines, removed 1 line
+      86  twice: `run_id` lets the consumer ignore the second one.
+      87 
+      88  **Wrong without failing.** An empty or invalid output is a fail
+          ure, not a success. Then
+      89 -3,000 empty outputs are 5% of the run, which is over the limit,
+         - and the run stops there.                                      
+      89 +3,000 empty outputs are 5% of the run, which is over the limit:
+         + we alert as soon as it is                                     
+      90 +passed, and the run ends as `failed`.                          
+      91  Later: compare each run with the previous one (output size, dur
+          ation, failure reasons).
+      92 
+      93  **Operation.** Kubernetes: a CronJob requests the run and a Dep
+          loyment runs the workers.
+
+● I've updated the design section of CLAUDE.md (batch-runner/CLAUDE.md) with
+  your three decisions. Nothing is committed, so please review the diff.
+  notified_at is a timestamp on the run, not an extra state: a failed run must
+  also be notified, and its status should stay failed.
+
+  Plan for step 1: state model and storage
+
+  Commit 1: project setup and state model
+  - pyproject.toml, with pytest as the only dependency, and make test.
+  - batch_runner/model.py: run and item states, and a pure function that decides
+    completed or failed from the totals.
+  - Tests: exactly 0.5% failed gives completed (300 of 60,000), and one more
+    gives failed.
+
+  Commit 2: storage
+  - batch_runner/store.py: SQLite with two tables. The caller passes in the
+    current time, so tests never wait.
+    - runs: id, state, creation time, notified_at
+    - items: run id, item id, state, attempts, next attempt time, lease owner,
+      lease expiry, output, failure reason
+  - Operations: create a run with its items, claim an item, save a success,
+    schedule a retry, mark an item as failed, and move a run to finalizing.
+  - Claim: it runs inside BEGIN IMMEDIATE, so two workers cannot both take the
+    last free slot. It also adds 1 to attempts, which is how a crash counts as
+    an attempt.
+  - Tests:
+    - Two workers never get the same item.
+    - A claim is refused at the limit, including when the running items belong
+      to two different runs.
+    - An item is not claimed before its next attempt time.
+    - Only the lease owner can save a result.
+    - A run does not move to finalizing while an item is pending or running.
+    - Requesting the same run twice does not duplicate its items.
+
+  Returning items with expired leases stays in step 3, and the manifest and
+  notification stay in step 4.
+
+  Two questions before I write code
+
+  1. Do you approve this plan? If so, I'll start with commit 1 only and show you
+     the diff.
+  2. Should retry-failed be in the slice? I recommend describing it in DESIGN.md
+     and building it only if time is left after step 4. Until then, a failed
+     run still has no way forward, and DESIGN.md should say so.
+
+❯ 1. Approve.
+  2. Describe it, we would have time for this
+
+● Approved, so I'll start commit 1. For retry-failed, I'll add it to the plan as
+  described in DESIGN.md, then built after step 4. First, a check of the tools
+  available here.
+
+  Ran 1 shell command · 1 failed (ctrl+o to expand)
+
+● Update(CLAUDE.md)
+  ⎿  Added 2 lines
+      102  2. Worker with a fake API, slots and retries.
+      103  3. Recovery: an expired lease returns the item, and a late wor
+           ker cannot save its result.
+      104  4. End of the run: failure limit, manifest and notification to
+            a fake downstream step.
+      105 +   Then, if there is time: `retry-failed`, which reopens only 
+          +the failed items of a run.                                    
+      106 +   DESIGN.md describes it in any case.                        
+      107  5. `make run`, structured logs with a run summary, README.md a
+           nd DESIGN.md.
+      108 
+      109  If time is short, cut from step 5. Do not cut recovery or its
+           tests.
+
+● Write(pyproject.toml)
+  ⎿  Wrote 12 lines to pyproject.toml
+       1 [project]
+       2 name = "batch-runner"
+       3 version = "0.1.0"
+       4 requires-python = ">=3.12"
+       5 dependencies = []
+       6
+       7 [dependency-groups]
+       8 dev = ["pytest>=8,<9"]
+       9
+      10 [tool.pytest.ini_options]
+     … +2 lines (ctrl+o to expand)
+
+● Write(Makefile)
+  ⎿  Wrote 10 lines to Makefile
+       1 .PHONY: test
+       2
+       3 # Plain venv and pip, so that a reviewer needs only Python 3.12
+         and make.
+       4 .venv/.installed: pyproject.toml
+       5   python3 -m venv .venv
+       6   .venv/bin/pip install --quiet "pytest>=8,<9"
+       7   touch $@
+       8
+       9 test: .venv/.installed
+     … +1 line (ctrl+o to expand)
+
+● Write(.gitignore)
+  ⎿  Wrote 5 lines to .gitignore
+      1 .venv/
+      2 __pycache__/
+      3 .pytest_cache/
+      4 *.db
+      5 *.db-*
+
+● Write(batch_runner/__init__.py)
+  ⎿  Wrote 0 lines to batch_runner/__init__.py
+      1 (No content)
+
+● Write(batch_runner/model.py)
+  ⎿  Wrote 38 lines to batch_runner/model.py
+       1 """Run and item states, and the rule that decides how a run ends
+         ."""
+       2
+       3 from enum import StrEnum
+       4
+       5
+       6 class RunState(StrEnum):
+       7     REQUESTED = "requested"
+       8     RUNNING = "running"
+       9     FINALIZING = "finalizing"
+     … +29 lines (ctrl+o to expand)
+
+● Write(tests/test_model.py)
+  ⎿  Wrote 24 lines to tests/test_model.py
+       1 import pytest
+       2
+       3 from batch_runner.model import RunState, final_run_state
+       4
+       5
+       6 @pytest.mark.parametrize(
+       7     ("total", "failed", "expected"),
+       8     [
+       9         (60_000, 0, RunState.COMPLETED),
+      10         (60_000, 300, RunState.COMPLETED),  # exactly 0.5%
+     … +14 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 1 is ready for your review. All 9 tests pass with make test, and
+  nothing is committed yet.
+
+  - model.py (batch-runner/batch_runner/model.py): the run and item states, plus
+    final_run_state(total, failed). It compares integers, so exactly 0.5% can't
+    land on the wrong side through float rounding.
+  - test_model.py (batch-runner/tests/test_model.py): 300 of 60,000 gives
+    completed, 301 gives failed, and impossible totals are rejected.
+  - Makefile (batch-runner/Makefile), pyproject.toml
+    (batch-runner/pyproject.toml) and .gitignore: make test creates the virtual
+    environment, so a reviewer needs only Python 3.12 (with venv) and make. The
+    first run needs network access to install pytest, and its version is written
+    in both the Makefile and pyproject.toml.
+
+  An assumption to confirm: a run with zero items raises an error instead of
+  ending as completed. An empty batch probably means the input is broken. If you
+  agree, it goes in DESIGN.md.
+
+  For the demo later: with fewer than 200 items, a single failed item is already
+  over 0.5%. make run therefore needs at least 200 items to show a completed
+  run with a failed item in its list.
+
+  Proposed commits
+
+  1. Add brief-specific CLAUDE.md with design decisions: only CLAUDE.md, so the
+     history shows the design came before the code.
+  2. Add run and item states with the failure limit: the code, tests and setup
+     files.
+
+  I would leave the PDF out of the repository, because it is the company's
+  document and they already have it.
+
+  Do you approve the zero-items rule and these two commits? After that, I'll
+  start on storage.
+
+❯ OK. Show me the files, the tables and the tests you plan. Wait for my OK.
+
+● Making the two approved commits first, then the storage plan.
+  Ran 1 shell command (ctrl+o to expand)
+
+● Both commits are in. Here is the plan for storage. I'll write no code until
+  you OK it.
+
+  Files
+
+  ┌───────────────────────┬──────────────────────────────────────────────────┐
+  │         File          │                     Content                      │
+  ├───────────────────────┼──────────────────────────────────────────────────┤
+  │ batch_runner/store.py │ The Store class, the table definitions and all   │
+  │                       │ the SQL                                          │
+  ├───────────────────────┼──────────────────────────────────────────────────┤
+  │ tests/test_store.py   │ Tests against a real SQLite file in a temporary  │
+  │                       │ folder                                           │
+  └───────────────────────┴──────────────────────────────────────────────────┘
+
+  Tables
+
+  runs, primary key run_id
+
+  ┌─────────────┬────────────────────────────────┐
+  │   Column    │             Notes              │
+  ├─────────────┼────────────────────────────────┤
+  │ run_id      │ For example 2026-12            │
+  ├─────────────┼────────────────────────────────┤
+  │ state       │ The five run states            │
+  ├─────────────┼────────────────────────────────┤
+  │ created_at  │ Passed in by the caller        │
+  ├─────────────┼────────────────────────────────┤
+  │ notified_at │ Empty until downstream accepts │
+  └─────────────┴────────────────────────────────┘
+
+  items, primary key (run_id, item_id)
+
+  ┌──────────────────────────┬──────────────────────────────────────────────┐
+  │          Column          │                    Notes                     │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ run_id, item_id          │ Also the output key and the idempotency key  │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ input                    │ Missing from my earlier plan                 │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ state                    │ The four item states                         │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ attempts                 │ Goes up by 1 on each claim                   │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ next_attempt_at          │ When a pending item can be claimed           │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ lease_owner,             │ Empty unless running                         │
+  │ lease_expires_at         │                                              │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ output, failure_reason   │ The result; the last failure reason is kept  │
+  │                          │ between retries                              │
+  └──────────────────────────┴──────────────────────────────────────────────┘
+
+  There is one index on (state, next_attempt_at), for the claim and the count of
+  running items.
+
+  Operations
+
+  - create_run(run_id, items, now): the same request twice changes nothing. The
+    same run_id with different items raises an error.
+  - claim_item(worker_id, now, lease_seconds, max_running): returns an item or
+    nothing. The first claim moves the run to running.
+  - save_success, schedule_retry, mark_failed: raise LeaseLost if the worker no
+    longer holds the item.
+  - start_finalizing(run_id): returns whether the run moved.
+
+  Tests
+
+  Commit 3: create and claim
+  1. Creating the same run twice does not duplicate items or reset progress.
+  2. The same run_id with different items is rejected, and so is an empty run.
+  3. Two threads compete for the last free slot, and only one gets an item.
+  4. The limit counts running items across two runs.
+  5. An item cannot be claimed before next_attempt_at.
+  6. The state is still there after closing and reopening the database.
+
+  Commit 4: results and end of items
+
+  7. A success stores the output and frees the slot.
+  8. A retry returns the item to pending with its reason and next attempt time.
+  9. A failed item is never claimed again.
+  10. A worker without the lease cannot save, retry or fail the item.
+  11. A run moves to finalizing only when no item is pending or running, and
+      only once.
+
+  Lease renewal and expiry stay in step 3.
+
+  Three choices to confirm
+
+  1. Lease check: compare the owner and the attempt number. With the owner
+     alone, a worker that loses an item and later claims it again could save the
+     result of its old call.
+  2. Late result: if the lease has expired but nobody has taken the item, accept
+     the result. Rejecting it would only repeat a finished call.
+  3. Output in the database: fine for the slice. In production, outputs go to
+     object storage and the table keeps only the location.
+
+  Do you approve the plan and these three choices?
+
+❯ Ok
+
+● Starting with commit 3: create and claim.
+
+● Write(batch_runner/store.py)
+  ⎿  Wrote 183 lines to batch_runner/store.py
+       1 """SQLite storage for runs and items. All the SQL of the service
+          is in this file.
+       2
+       3 The caller always passes the current time (seconds), so tests ne
+         ver wait.
+       4 """
+       5
+       6 import sqlite3
+       7 from collections.abc import Iterator, Mapping
+       8 from contextlib import contextmanager
+     … +175 lines (ctrl+o to expand)
+
+● Write(tests/test_store.py)
+  ⎿  Wrote 112 lines to tests/test_store.py
+      1 from collections.abc import Iterator
+      2 from concurrent.futures import ThreadPoolExecutor
+      3 from pathlib import Path
+      4 from threading import Barrier
+      5
+      6 import pytest
+      7
+      8 from batch_runner.model import ItemState, RunState
+      9 from batch_runner.store import ClaimedItem, RunConflict, Store
+     … +103 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● All 17 tests pass, but the suite takes 6.8 seconds and each claim costs 34 ms,
+  so I'm tracking down the cause while running the independent checks.
+  · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● The logic isn't the bottleneck; disk syncs are, since a claim takes 0.05 to
+  0.16 ms without them. I'm grouping the table creation into one transaction
+  next to see whether that cuts the 1.1 s database open time. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● I'll check the file as it stands now before handing it over.
+
+  Read 1 file, ran 1 shell command (ctrl+o to expand)
+
+● Commit 3 (create and claim) is ready for your review. All 17 tests pass, and
+  nothing from this step is committed yet.
+
+  - store.py (batch-runner/batch_runner/store.py): the two tables, create_run
+    and claim_item. I also added two small read methods, run_state and
+    count_items, which the tests use and later steps will need.
+  - test_store.py (batch-runner/tests/test_store.py): the six planned tests,
+    with "different items" and "empty run" split in two, plus a basic claim
+    test.
+
+  The slot limit test catches the bug it is for. In a separate copy, I removed
+  the lock (BEGIN IMMEDIATE) and the test failed 30 times out of 30. With the
+  real code, it passed 30 out of 30. In Postgres, this lock must become an
+  advisory lock.
+
+  One decision for you: disk syncs
+
+  The suite takes about 6 seconds, which breaks your "tests are fast" rule. The
+  cause is SQLite waiting for this machine's disk. I put the table creation in
+  one transaction, but that alone didn't fix it.
+
+  ┌─────────────────────┬─────────┬─────────────────────────────────────────┐
+  │                     │  Time   │                                         │
+  │       Option        │  per    │                Trade-off                │
+  │                     │  claim  │                                         │
+  ├─────────────────────┼─────────┼─────────────────────────────────────────┤
+  │ A. synchronous =    │         │ A worker crash loses nothing. A power   │
+  │ NORMAL              │ under   │ cut or system crash can lose the last   │
+  │ (recommended)       │ 0.1 ms  │ few commits, so some items may be       │
+  │                     │         │ processed again.                        │
+  ├─────────────────────┼─────────┼─────────────────────────────────────────┤
+  │                     │ 34 to   │ Also survives a power cut, but tests    │
+  │ B. Keep FULL (now)  │ 167 ms  │ and the demo are slow, and claims wait  │
+  │                     │         │ for each other.                         │
+  └─────────────────────┴─────────┴─────────────────────────────────────────┘
+
+  I recommend A because SQLite is only for the laptop, and the design already
+  allows an item to be processed more than once. Postgres would keep its safe
+  default. A won't remove all the test time, because opening a new database
+  still took 0.3 to 0.5 seconds. I'd measure the suite again after the change.
+
+  Your OK
+
+  1. A or B?
+  2. Can I commit this as Add storage to create runs and claim items? With A,
+     I'd add that one line, rerun all the tests and then commit. Next would be
+     commit 4: results, retries and finalizing.
+
+❯ 1.A
+  2.Commit
+
+● Update(batch_runner/store.py)
+  ⎿  Added 3 lines
+      62          )
+      63          self._db.row_factory = sqlite3.Row
+      64          self._db.execute("PRAGMA journal_mode = WAL")
+      65 +        # No disk sync per commit. A worker crash loses nothing
+         +; a power cut can lose the                                     
+      66 +        # last commits, and then some items are processed again
+         +.                                                              
+      67 +        self._db.execute("PRAGMA synchronous = NORMAL")        
+      68          self._db.execute("PRAGMA foreign_keys = ON")
+      69          # One transaction, so that a new database needs one dis
+          k sync, not one per table.
+      70          self._db.executescript(f"BEGIN IMMEDIATE; {SCHEMA} COMM
+          IT;")
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 5b9bdba is in and all 17 tests pass, down from 5.7 to 4.7 seconds; I'll
+  look at the per-test database setup next, then start commit 4 (results,
+  retries and finalizing). · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● All 25 tests pass and each safety check is covered, though the 18.7-second
+  runtime is partly from tests competing for disk. Creating a database per test
+  is the main slowdown, so I'm trying a single shared database copied for each
+  test. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 4 is ready for your review. All 25 tests pass, and nothing from this
+  step is committed yet.
+
+  What changed
+
+  store.py (batch-runner/batch_runner/store.py)
+  - save_success, schedule_retry and mark_failed: all three go through one
+    private method, _end_claim. It checks the owner and attempt number and
+    changes the item in a single statement. If the worker no longer holds the
+    item, it raises LeaseLost.
+  - start_finalizing: moves the run only if no item is pending or running. If
+    two workers try at once, only one gets True. An unknown run raises an error.
+  - item_status: a small read method, used by the tests for now.
+
+  test_store.py (batch-runner/tests/test_store.py)
+  - The five planned tests, plus one for finalizing an unknown run.
+  - I removed the attempt, owner, pending and running checks one at a time in
+    separate copies. The tests failed each time.
+
+  Two things to know
+
+  - A success clears the failure reason. An item that fails with a timeout and
+    then succeeds keeps attempts = 2, but not the word "timeout". The worker
+    logs in step 2 should record each failure, or we can't count retries by
+    reason.
+  - Test time: the tests now copy one empty database instead of creating one
+    each. The suite takes 4.8 seconds for 25 tests, compared with 4.7 for 17
+    before. What remains is mostly SQLite syncing to disk when each test closes
+    its database. I'd leave it there.
+
+  Your OK
+
+  Can I commit this in two parts?
+  1. Reuse one empty database in the store tests
+  2. Save item results and finalize runs
+
+  That finishes step 1. Next I'll show you the plan for step 2: the worker, the
+  fake API, slots and retries.
+
+❯ OK
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Step 1 is finished: both commits are in, and the tests passed on each one.
+  Here is the plan for step 2. I'll write no code until you OK it.
+
+  Files
+
+  ┌────────────────────────────┬─────────────────────────────────────────────┐
+  │            File            │                   Content                   │
+  ├────────────────────────────┼─────────────────────────────────────────────┤
+  │                            │ The processor type (input, idempotency key  │
+  │ batch_runner/processing.py │ -> output) and two errors: TemporaryError   │
+  │                            │ and BadInputError                           │
+  ├────────────────────────────┼─────────────────────────────────────────────┤
+  │ batch_runner/retry.py      │ A pure function that decides between "retry │
+  │                            │  at this time" and "failed"                 │
+  ├────────────────────────────┼─────────────────────────────────────────────┤
+  │ batch_runner/worker.py     │ Processes one item, and runs the slots      │
+  ├────────────────────────────┼─────────────────────────────────────────────┤
+  │ batch_runner/fake_api.py   │ Waits, and sometimes fails, with a fixed    │
+  │                            │ random seed                                 │
+  └────────────────────────────┴─────────────────────────────────────────────┘
+
+  Slots are threads, each with its own Store. The code stays simple to explain,
+  and 20 threads that mostly wait cost little. A thread can't be killed from
+  outside, so the API client must enforce the hard timeout.
+
+  Tests
+
+  Commit 5: retry rule
+  1. The delay grows with each attempt and stays within its jitter range.
+  2. The fifth temporary failure is final, and bad input fails on the first
+     attempt.
+
+  Commit 6: process one item, and the fake API
+
+  3. A success is saved, and the API receives run_id/item_id as the key.
+  4. A temporary failure schedules a retry, and the item succeeds later.
+  5. An empty output never counts as a success.
+  6. An unexpected error is logged with its traceback, and the worker continues.
+  7. If the lease is lost, the result is dropped and logged.
+  8. The fake API gives the same results with the same seed.
+
+  Commit 7: slots and drain
+
+  9. Calls in progress never pass the limit, even with more threads than slots.
+  10. After a stop request, current items finish and no new ones start.
+
+  Lease renewal stays in step 3, and connecting SIGTERM to the drain comes with
+  make run in step 5.
+
+  Three choices to confirm
+
+  1. Empty output: I recommend retrying it like a temporary failure, up to 5
+     attempts. The alternative is to fail it at once, which saves calls but
+     gives up on a one-time glitch.
+  2. Unexpected errors (a bug in our code): I recommend the same treatment, with
+     an error log. The alternative is to stop the worker, but then one strange
+     item could stop them all.
+  3. Backoff: I recommend about 1, 2, 4 and 8 minutes, each reduced by up to
+     half at random.
+
+  A weak point in the retry design: five attempts then cover only 7.5 to 15
+  minutes. If the API is down for longer, items use up their attempts quickly
+  and the run can pass 0.5%. The full fix is to pause all claims while most
+  calls fail. I'd leave that out of the slice and describe it in DESIGN.md, with
+  retry-failed as the way to recover.
+
+  Do you approve the plan and these three choices?
+
+❯ Yes to the three choices.
+  1. Retry. Save the reason as empty_output.
+  2. Retry with an error log and the traceback.
+  3. OK. Make the times configurable, so that tests and the demo don't wait.
+     Leave the pause out of the code. Describe it in DESIGN.md as the next
+  improvement, with retry-failed as the recovery.
+
+● Starting with commit 5, the retry rule. I'll also record these decisions in
+  CLAUDE.md now, so the DESIGN.md point about the pause isn't lost before step
+  5.
+
+● Write(batch_runner/processing.py)
+  ⎿  Wrote 15 lines to batch_runner/processing.py
+       1 """What the worker needs to know about processing one item. The
+         rest is a black box."""
+       2
+       3 from collections.abc import Callable
+       4
+       5 # Takes the item's input and an idempotency key, and returns the
+          output. It must enforce
+       6 # its own timeout, because the worker cannot stop a thread from
+         outside.
+       7 Processor = Callable[[str, str], str]
+     … +8 lines (ctrl+o to expand)
+
+● Write(batch_runner/retry.py)
+  ⎿  Wrote 29 lines to batch_runner/retry.py
+       1 """The rule that decides whether a failed attempt is retried, an
+         d when."""
+       2
+       3 from dataclasses import dataclass
+       4 from random import Random
+       5
+       6 from batch_runner.processing import BadInputError
+       7
+       8
+       9 @dataclass(frozen=True)
+     … +20 lines (ctrl+o to expand)
+
+● Write(tests/test_retry.py)
+  ⎿  Wrote 49 lines to tests/test_retry.py
+      1 from random import Random
+      2
+      3 import pytest
+      4
+      5 from batch_runner.processing import BadInputError, TemporaryError
+      6 from batch_runner.retry import RetryPolicy, next_attempt_at
+      7
+      8 NOW = 1_000.0
+      9 POLICY = RetryPolicy(max_attempts=5, first_delay_seconds=60)
+     … +40 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 5, the retry rule, is ready for your review. All 33 tests pass, and
+  nothing from this step is committed yet.
+
+  What changed
+
+  - processing.py (batch-runner/batch_runner/processing.py): the processor type,
+    TemporaryError and BadInputError.
+  - retry.py (batch-runner/batch_runner/retry.py): next_attempt_at returns the
+    time of the next attempt, or None if the failure is final. It never touches
+    the clock or the database.
+  - Configurable times: RetryPolicy holds the number of attempts and the first
+    delay. The defaults are 5 attempts and 60 seconds, and tests and the demo
+    can use 0.
+  - test_retry.py (batch-runner/tests/test_retry.py): the two planned tests,
+    plus one for unexpected errors and one for the configurable times.
+  - CLAUDE.md (batch-runner/CLAUDE.md): your three choices, plus the pause and
+    retry-failed as points that DESIGN.md must cover.
+
+  One detail to be able to explain: the usual "full jitter" picks a delay
+  between zero and the maximum. I remove at most half, so an item never retries
+  almost immediately against an API that is already struggling.
+
+  Your OK
+
+  Can I commit this in two parts?
+  1. Record the retry decisions in CLAUDE.md
+  2. Add the retry rule with backoff and jitter
+
+  Next is commit 6: processing one item, and the fake API.
+
+❯ OK
+
+  Ran 1 shell command (ctrl+o to expand)
+● Both are committed. Now commit 6. The worker tests need the same database
+  fixtures, so I'll move those to tests/conftest.py, where pytest shares them
+  between files.
+
+● Write(batch_runner/worker.py)
+  ⎿  Wrote 89 lines to batch_runner/worker.py
+       1 """Processes items: claims one, calls the processor and saves wh
+         at happened."""
+       2
+       3 import logging
+       4 from collections.abc import Callable
+       5 from dataclasses import dataclass, field
+       6 from random import Random
+       7
+       8 from batch_runner.processing import BadInputError, Processor, Te
+         mporaryError
+     … +81 lines (ctrl+o to expand)
+
+● Write(batch_runner/fake_api.py)
+  ⎿  Wrote 56 lines to batch_runner/fake_api.py
+       1 """A stand-in for the external API: it waits, and sometimes fail
+         s."""
+       2
+       3 import time
+       4 from collections import Counter
+       5 from collections.abc import Callable
+       6 from dataclasses import dataclass
+       7 from random import Random
+       8 from threading import Lock
+       9
+     … +47 lines (ctrl+o to expand)
+
+● Write(tests/conftest.py)
+  ⎿  Wrote 27 lines to tests/conftest.py
+       1 import shutil
+       2 from collections.abc import Iterator
+       3 from pathlib import Path
+       4
+       5 import pytest
+       6
+       7 from batch_runner.store import Store
+       8
+       9
+      10 @pytest.fixture(scope="session")
+     … +17 lines (ctrl+o to expand)
+
+● Write(tests/test_worker.py)
+  ⎿  Wrote 113 lines to tests/test_worker.py
+       1 import logging
+       2 from random import Random
+       3
+       4 import pytest
+       5
+       6 from batch_runner.model import ItemState
+       7 from batch_runner.processing import BadInputError, Processor, Te
+         mporaryError
+       8 from batch_runner.retry import RetryPolicy
+       9 from batch_runner.store import ItemStatus, Store
+     … +104 lines (ctrl+o to expand)
+
+● Write(tests/test_fake_api.py)
+  ⎿  Wrote 39 lines to tests/test_fake_api.py
+       1 import pytest
+       2
+       3 from batch_runner.fake_api import FakeApi, FakeApiSettings
+       4 from batch_runner.processing import BadInputError, TemporaryErro
+         r
+       5
+       6 KEYS = [f"r1/{n}" for n in range(100)]
+       7
+       8
+       9 def call(api: FakeApi, key: str) -> str:
+     … +30 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● All 44 tests pass, but I found two issues to fix before you review: the
+  late-result test swaps out a store method in a confusing way, and the fake
+  API's timeout matches the shutdown grace period, so slow calls could be cut
+  off too early. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 6 is ready for your review: the worker can process one item, and the
+  fake API works. All 44 tests pass, and nothing from this step is committed
+  yet.
+
+  What changed
+
+  - worker.py (batch-runner/batch_runner/worker.py): process_next claims an
+    item, calls the processor and saves the result, a retry or a failure.
+    - Every failed attempt is logged with its reason. Unexpected errors also get
+      the traceback.
+    - If another worker has taken the item, the late result is dropped and
+      logged.
+    - Database errors are raised, because the worker can't do anything useful
+      without its state.
+  - fake_api.py (batch-runner/batch_runner/fake_api.py): it can simulate slow
+    calls, timeouts, rate limits, empty outputs and bad input. The results
+    depend on the seed, the item and the call number, so the order of the
+    threads can't change them.
+  - test_worker.py (batch-runner/tests/test_worker.py) and test_fake_api.py
+    (batch-runner/tests/test_fake_api.py): the planned tests. When I removed the
+    lease check in a separate copy, both late-result tests failed, as they
+    should.
+  - conftest.py (batch-runner/tests/conftest.py): the database fixtures, moved
+    out of test_store.py without changes.
+
+  Two values to confirm
+
+  1. max_running = 190: the default leaves 10 calls of margin for the ones still
+     running after a hard crash. A crash of a worker with 20 slots could still
+     pass 200 for a short time. Full protection against one such crash needs
+     180, which makes the run about 5% longer than with 190. I'd keep 190,
+     because the API answers extra calls with a rate limit and we retry those.
+  2. API timeout of 310 seconds: it must be longer than the slowest item (300)
+     and shorter than the shutdown grace period (330).
+
+  Your OK
+
+  Do you confirm both values, and can I commit this in three parts?
+  1. Share the database fixtures between tests
+  2. Add a fake API with repeatable failures
+  3. Process one item with retries
+
+  Next is commit 7: running many slots at once, and the drain.
+
+❯ Ok
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● All three are committed, and each commit passes its tests on its own. Now
+  commit 7: slots and drain.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● The limit test still passed 5 of 5 with the slot limit removed, so it isn't
+  guarding the limit. Calls finish too fast for the other slots to overrun, so
+  I'm holding calls until a slot is refused an item. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 7, slots and drain, is ready for your review. All 47 tests pass (run in
+  two parts at the same time), and nothing from this step is committed yet.
+
+  What changed
+
+  worker.py (batch-runner/batch_runner/worker.py): run_worker
+  - It runs 20 slots by default. Each slot is a thread with its own database
+    connection.
+  - Drain: once stop is set, no slot takes a new item, and each slot finishes
+    the one it has.
+  - Broken slot: if a slot fails, for example because the database is gone, the
+    worker drains and raises the error so that Kubernetes restarts it. This
+    wasn't in the plan. Without it, a worker could go on with fewer slots and
+    nobody would notice.
+
+  test_worker.py (batch-runner/tests/test_worker.py)
+  - The two planned tests, plus one for the broken slot.
+
+  A test of mine was wrong
+
+  My first limit test still passed when I removed the limit from the code, so it
+  proved nothing. The calls ended too quickly for other slots to go over the
+  limit.
+
+  Now the calls stay open until another slot has asked for an item and been
+  refused. With the limit removed, the test fails 5 times out of 5, with 8 calls
+  at once instead of 3. With the real code, it passed 10 out of 10. This is a
+  good example for the "where it was wrong" bullets in ai/.
+
+  Not covered yet
+
+  Leases aren't renewed, and nothing returns an item after a crash. That is step
+  3.
+
+  Your OK
+
+  Can I commit this as Run items in parallel slots and drain on stop?
+
+  That finishes step 2. Next I'll show you the plan for step 3: lease renewal,
+  expired leases and crash recovery.
+
+❯ OK
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Step 2 is finished: commit e4b7c1a is in, and all 47 tests pass. Here is the
+  plan for step 3, recovery. I'll write no code until you OK it.
+
+  How it works
+
+  Each worker gets one extra thread, the heartbeat. Every 30 seconds it does two
+  things:
+  1. Renew: extend the leases of the items this worker is processing now. It
+     keeps doing this during a drain, until the last slot ends.
+  2. Recover: return items with an expired lease, whichever worker had them.
+     Every worker does this, so no single process is responsible for recovery.
+
+  Changes by file
+
+  ┌────────────────────────┬─────────────────────────────────────────────────┐
+  │          File          │                     Change                      │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ store.py               │ renew_leases(claims, now, lease_seconds) and    │
+  │                        │ recover_expired(now, max_attempts)              │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ worker.py              │ The heartbeat thread, and a list of the items   │
+  │                        │ in progress                                     │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ tests/test_recovery.py │ All the recovery tests                          │
+  └────────────────────────┴─────────────────────────────────────────────────┘
+
+  The tables don't change.
+
+  Tests
+
+  Commit 8: return expired items
+  1. An expired item goes back to pending, and another worker completes it.
+  2. An item with a valid lease is not touched.
+  3. An item that expires on its fifth attempt becomes failed with the reason
+     lease_expired, so an item that always kills its worker can't block the run.
+  4. If two workers recover at the same time, each item returns only once.
+  5. A real crash: the test starts a separate process that claims an item, kills
+     it with SIGKILL, and another worker finishes the item. The clock is fake,
+     so nothing waits 2 minutes.
+
+  Commit 9: renew leases
+
+  6. A call longer than the lease keeps its item.
+  7. A renewal can't bring back an item that another worker already has.
+  8. Leases are renewed during a drain.
+  9. If the heartbeat breaks, the worker drains and raises the error, like a
+     broken slot.
+
+  Three choices to confirm
+
+  1. When a recovered item can run again: I recommend at once. The old API call
+     may still be running for about 3 more minutes, so there can be a duplicate
+     call, which the idempotency key covers if the API supports it. The
+     alternative is to wait until the old call must have ended, which avoids the
+     duplicate but adds that delay after each crash.
+  2. Worker names: I recommend adding a random part at each start. Otherwise, a
+     restarted worker with the same name could be confused with the one that
+     died.
+  3. Clock: leases use each worker's own clock. That is fine on a laptop. In
+     production, I'd use the time from Postgres so that machines with different
+     clocks agree, and say so in DESIGN.md.
+
+  Do you approve the plan and these three choices?
+
+❯ 1. At once because you only need the result.
+  2. Ok, Random Id
+  3. Ok
+
+● Recorded. Starting with commit 8: returning items whose lease has expired.
+
+● Write(tests/test_recovery.py)
+  ⎿  Wrote 121 lines to tests/test_recovery.py
+       1 import signal
+       2 import subprocess
+       3 import sys
+       4 from concurrent.futures import ThreadPoolExecutor
+       5 from pathlib import Path
+       6 from random import Random
+       7 from threading import Barrier
+       8
+       9 from batch_runner.model import ItemState
+      10 from batch_runner.store import ItemStatus, RecoveredItem, Store
+     … +111 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 8, recovery of expired items, is ready for your review. All 52 tests
+  pass (run in two parts at the same time), and nothing from this step is
+  committed yet.
+
+  What changed
+
+  store.py (batch-runner/batch_runner/store.py): recover_expired
+  - It finds every running item with an expired lease and returns it to pending,
+    ready to run at once.
+  - If that was the fifth attempt, the item becomes failed with the reason
+    lease_expired.
+  - It is a single SQL statement, so two workers can't recover the same item.
+  - It returns the list of recovered items, so that the worker can log each one
+    in commit 9.
+
+  test_recovery.py (batch-runner/tests/test_recovery.py)
+  - The five planned tests. The crash test starts a real worker process, kills
+    it with SIGKILL in the middle of a call, and checks that another worker
+    completes the item.
+  - When I removed the expiry check or the last-attempt check in separate
+    copies, the matching test failed each time.
+
+  Not covered yet
+
+  Nothing calls recover_expired outside the tests. The heartbeat in commit 9
+  will do it.
+
+  Your OK
+
+  Can I commit this as Return items with an expired lease?
+
+  Next is commit 9: the heartbeat, lease renewal and random worker ids. I'll
+  also record your three choices in CLAUDE.md, including the Postgres clock as a
+  point for DESIGN.md.
+
+❯ Ok
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Committed as 3ddb4c5. Now commit 9: the heartbeat, lease renewal and random
+  worker ids.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● All 58 tests pass, but breaking lease renewal on purpose made the long-call
+  test hang rather than fail, so I'm adding a timeout to it and trimming the
+  repeated run_worker calls. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 9, the heartbeat, is ready for your review. All 58 tests pass (run in
+  three parts at the same time), and nothing from this step is committed yet.
+
+  What changed
+
+  - store.py (batch-runner/batch_runner/store.py): renew_leases extends the
+    leases that a worker still holds.
+  - worker.py (batch-runner/batch_runner/worker.py):
+    - The heartbeat thread first renews this worker's leases, then recovers
+      expired items and logs each one. It continues during a drain, until the
+      last slot ends.
+    - Each start of a worker gets a random id.
+    - A broken heartbeat stops the worker with an error, like a broken slot.
+  - test_recovery.py (batch-runner/tests/test_recovery.py): the four planned
+    tests, plus two: a running worker picks up a dead worker's item on its own,
+    and each start gets a new id.
+  - test_worker.py (batch-runner/tests/test_worker.py): the broken slot test now
+    breaks only the slots. Otherwise, the heartbeat's error could have made it
+    pass.
+  - CLAUDE.md (batch-runner/CLAUDE.md): your three choices.
+
+  When I broke the renewal or the drain behaviour in separate copies, the
+  long-call test failed each time. Its first version hung instead of failing, so
+  I put a limit on its wait.
+
+  One change from the plan
+
+  I planned a list of the items in progress, but the code doesn't need it. Each
+  start has a unique id, so the heartbeat renews every item owned by its own
+  slots. That is less code and no shared list between threads.
+
+  The trade-off: if one slot breaks in the middle of an item, that item stays
+  reserved until the whole worker has drained, about 5 minutes at most, plus the
+  lease. It is delayed, not lost.
+
+  Your OK
+
+  Do you accept that change, and can I commit this in two parts?
+  1. Record the recovery decisions in CLAUDE.md
+  2. Renew leases and recover items with a heartbeat
+
+  That finishes step 3. Next I'll show you the plan for step 4: the end of the
+  run, the manifest and the notification.
+
+❯ OK
+
+  Ran 1 shell command (ctrl+o to expand)
+● Step 3 is finished: both commits are in, and all 58 tests pass. The first
+  commit was at 12:49 and the last at 13:33, so about 45 minutes of commits,
+  plus the design time before them. Here is the plan for step 4. I'll write no
+  code until you OK it.
+
+  How a run ends
+
+  Each worker gets one more thread, the finisher. It looks for work every few
+  seconds, and each step is safe to repeat after a crash:
+  1. All items ended: running -> finalizing.
+  2. Write the outputs and the manifest, then set completed or failed.
+  3. Notify downstream, then save notified_at. If the notification fails, try
+     again on the next pass, with no limit.
+
+  It is separate from the heartbeat, because a slow downstream must not delay
+  lease renewal.
+
+  Files
+
+  ┌────────────────────────────┬─────────────────────────────────────────────┐
+  │            File            │                   Content                   │
+  ├────────────────────────────┼─────────────────────────────────────────────┤
+  │ batch_runner/finish.py     │ The three steps above, and the failure      │
+  │                            │ alert                                       │
+  ├────────────────────────────┼─────────────────────────────────────────────┤
+  │ batch_runner/downstream.py │ The notifier type, and a fake downstream    │
+  ├────────────────────────────┼─────────────────────────────────────────────┤
+  │ store.py, worker.py        │ Queries for the finisher, and its thread    │
+  ├────────────────────────────┼─────────────────────────────────────────────┤
+  │ tests/test_finish.py       │ All the tests of this step                  │
+  └────────────────────────────┴─────────────────────────────────────────────┘
+
+  Output folder: <run_id>/outputs.jsonl and <run_id>/manifest.json. The manifest
+  has the run id, status, totals, location of the outputs, and the failed items
+  with their reasons.
+
+  Tests
+
+  Commit 10: finalize and manifest
+  1. A run at the limit ends as completed, and one over it as failed. The
+     manifest has the right totals and list.
+  2. After a crash between the manifest and the final state, another pass
+     finishes the run with an identical manifest.
+  3. A reader never sees half a file: we write a temporary file and rename it.
+
+  Commit 11: notification
+
+  4. Downstream is told only after the manifest exists.
+  5. A rejected notification is sent again until it is accepted.
+  6. After a crash before notified_at is saved, the notification arrives twice
+     and the fake downstream starts once.
+  7. The fake downstream doesn't start for a failed run.
+
+  Commit 12: finisher thread and alert
+
+  8. From start to end: a worker takes a requested run to a notified downstream.
+  9. The alert is raised once, as soon as failures pass 0.5%, and the remaining
+     items still run.
+
+  Three choices to confirm
+
+  1. Failed runs: I recommend notifying downstream with status: failed, so it
+     knows that nothing is coming. It must check the status before it starts.
+     The alternative is to alert only the owning team, and downstream just
+     waits.
+  2. Alert once: I recommend a new alerted_at column on runs, so that ten
+     workers or a restart don't repeat the alert. The alert itself is an error
+     log in the slice.
+  3. Empty finish: a drain also stops the finisher. Another worker, or the next
+     start, continues from the saved state.
+
+  Do you approve the plan and these three choices?
+
+❯ 1. Notify with the status, because. Add a test: downstream does not start
+  when the status is failed.
+  2. OK. In DESIGN.md, say that a crash between the update and the log loses
+  the alert, and that in production the alert comes from metrics.
+  3. OK. Add a test: stop after the manifest and before the notification, then
+  restart.
+
+● Approved and noted. Your first answer stops after "because", so I'll go with
+  what you decided: notify with the status. If a reason is missing there, send
+  it and I'll record it.
+
+  Starting with commit 10: finalize the run and write the manifest.
+
+● Write(batch_runner/finish.py)
+  ⎿  Wrote 80 lines to batch_runner/finish.py
+       1 """The end of a run: writes the outputs and the manifest, and se
+         ts the final state.
+       2
+       3 Every step is safe to repeat, because a worker can stop between
+         any two of them. Two
+       4 workers can also do the same step at the same time: they write t
+         he same content.
+       5 """
+       6
+       7 import json
+     … +73 lines (ctrl+o to expand)
+
+● Write(tests/test_finish.py)
+  ⎿  Wrote 100 lines to tests/test_finish.py
+      1 import json
+      2 from collections.abc import Iterator
+      3 from pathlib import Path
+      4
+      5 import pytest
+      6
+      7 from batch_runner.finish import finalize_runs, manifest_path, wri
+        te_whole_file
+      8 from batch_runner.model import RunState
+      9 from batch_runner.store import Store
+     … +91 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 10, the end of the run, is ready for your review. All 63 tests pass
+  (run in three parts at the same time), and nothing from this step is committed
+  yet.
+
+  What changed
+
+  - finish.py (batch-runner/batch_runner/finish.py): finalize_runs moves
+    finished runs to finalizing, writes outputs.jsonl and then manifest.json,
+    and sets the final state last. A run marked completed or failed therefore
+    always has its files.
+  - store.py (batch-runner/batch_runner/store.py): end_run, plus the queries for
+    runs by state, outputs and failed items.
+  - test_finish.py (batch-runner/tests/test_finish.py): the three planned tests,
+    plus one that a run with open items is left alone. When I wrote the files
+    directly in a separate copy, without the temporary file, the
+    interrupted-write test failed, as it should.
+  - CLAUDE.md (batch-runner/CLAUDE.md): your three choices, including the
+    DESIGN.md note about the lost alert.
+
+  Two details to be able to explain
+
+  - The manifest has no timestamp. After a crash, the step runs again and must
+    write exactly the same file.
+  - A hard kill can leave a .tmp file in the run's folder. It is harmless,
+    because readers only use the final names. In production, object storage
+    replaces this part: an upload becomes visible only when it is complete.
+
+  Your OK
+
+  Can I commit this in two parts?
+  1. Record the end of run decisions in CLAUDE.md
+  2. Write the outputs and the manifest when a run ends
+
+  Next is commit 11: the notification and the fake downstream, with your two
+  extra tests (no start on failed, and a stop between the manifest and the
+  notification).
+
+❯ ok
+
+● Write(batch_runner/downstream.py)
+  ⎿  Wrote 53 lines to batch_runner/downstream.py
+      1 """How we tell the downstream step that a run ended, and a fake o
+        ne for the demo."""
+      2
+      3 import json
+      4 import logging
+      5 from collections.abc import Callable
+      6 from dataclasses import dataclass
+      7 from pathlib import Path
+      8
+      9 from batch_runner.model import RunState
+     … +44 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 10 is in as two commits. Commit 11, the notification, is ready for your
+  review. All 68 tests pass (run in three parts at the same time), and nothing
+  from this step is committed yet.
+
+  What changed
+
+  - downstream.py (batch-runner/batch_runner/downstream.py): the notification
+    (run id, status, manifest location), and a fake downstream that shows what a
+    real consumer must do: check the status, and ignore a run it has already
+    seen.
+  - finish.py (batch-runner/batch_runner/finish.py): notify_runs tells
+    downstream about every ended run that it hasn't accepted yet. A rejection is
+    logged as an error and tried again on the next pass, and it doesn't hold
+    back other runs.
+  - store.py (batch-runner/batch_runner/store.py): runs_to_notify and
+    mark_notified.
+  - test_finish.py (batch-runner/tests/test_finish.py): five new tests,
+    including your two: downstream doesn't start when the status is failed, and
+    a stop between the manifest and the notification continues after a restart.
+
+  I also broke two rules in separate copies, and the tests caught both:
+  - Saving notified_at before sending: two tests failed. That order could lose
+    the notification.
+  - Downstream ignoring the status: the failed status test failed.
+
+  Two limits to know
+
+  - Duplicates: the fake downstream remembers the runs it has seen only in
+    memory. A real consumer must save them, or a restart would make it start
+    twice.
+  - retry-failed: a consumer that ignores every repeated run_id would also
+    ignore a later completed after a failed. If we build retry-failed, the
+    notification needs a revision number.
+
+  Your OK
+
+  Can I commit this as Notify downstream when a run ends?
+
+  Next is commit 12, the last one of step 4: the finisher thread, the single
+  alert over 0.5%, and the first test of the whole flow from start to end.
+
+❯ Ok
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 12 is ready for your review, and with it the whole flow works from
+  start to end. All 73 tests pass (run in three parts at the same time), and
+  nothing from this step is committed yet.
+
+  What changed
+
+  - worker.py (batch-runner/batch_runner/worker.py): the finisher thread. The
+    worker receives a finish function and calls it every 5 seconds, so it knows
+    nothing about manifests or downstream. If it breaks, for example because the
+    disk is full, the worker drains and raises the error.
+  - finish.py (batch-runner/batch_runner/finish.py): finish_runs does one full
+    pass: alert, finalize, notify. The alert is an error log.
+  - store.py (batch-runner/batch_runner/store.py): the alerted_at column, and
+    mark_alerted, which returns True only to the first caller.
+  - test_end_to_end.py (batch-runner/tests/test_end_to_end.py): 50 items go
+    through 8 slots and the fake API, with rate limits and empty outputs. One
+    run ends as completed and downstream starts. The other has bad input, ends
+    as failed, and downstream doesn't start.
+  - test_finish.py (batch-runner/tests/test_finish.py), test_worker.py
+    (batch-runner/tests/test_worker.py) and test_recovery.py
+    (batch-runner/tests/test_recovery.py): two alert tests, one for a broken
+    finisher, and the calls updated for the new parameter.
+
+  A gap I closed: if the last items of a run push it over 0.5%, the run could
+  end before anyone checked the limit. The finisher now checks again just before
+  it finalizes. When I removed that check or the "only once" rule in separate
+  copies, a test failed each time.
+
+  Your OK
+
+  1. Can I commit this as Finish runs from the worker and alert over the limit?
+  2. What comes next? The plan puts retry-failed before step 5, if there is
+     time. I recommend step 5 first: make run, SIGTERM, README.md and DESIGN.md.
+     The brief requires one command to run it, and that doesn't exist yet.
+     retry-failed is useful but optional, and DESIGN.md will describe it in any
+     case.
+
+  Please check your own clock too: I only see the commit times, not how much of
+  the 2 hours you have used.
+
+❯ Ok
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Step 4 is finished: commit 029b08b is in, and all 73 tests pass. Here is the
+  plan for step 5, which now comes before retry-failed. I'll write no code until
+  you OK it.
+
+  How make run behaves
+
+  - It requests a run of 1,000 small items, processes them with 20 slots, and
+    ends when downstream accepts the result. I expect about 15 to 30 seconds and
+    will measure it.
+  - The waits are short: calls take a fraction of a second, the first retry
+    delay is 0.5 seconds and the lease is 5 seconds.
+  - It continues unfinished work. You can kill it in the middle, type make run
+    again, and watch it recover the items and finish. That shows the most
+    important part of the design live.
+
+  Files
+
+  ┌──────────────────────────┬───────────────────────────────────────────────┐
+  │           File           │                    Content                    │
+  ├──────────────────────────┼───────────────────────────────────────────────┤
+  │ batch_runner/__main__.py │ Settings for the demo, logging, and SIGTERM   │
+  │                          │ and Ctrl+C connected to the drain             │
+  ├──────────────────────────┼───────────────────────────────────────────────┤
+  │ batch_runner/report.py   │ The progress line and the final summary       │
+  ├──────────────────────────┼───────────────────────────────────────────────┤
+  │ Makefile                 │ make run                                      │
+  ├──────────────────────────┼───────────────────────────────────────────────┤
+  │ README.md, DESIGN.md     │ How to run it, and the design in one page     │
+  └──────────────────────────┴───────────────────────────────────────────────┘
+
+  Commits and tests
+
+  Commit 13: make run and SIGTERM
+  1. A real process gets SIGTERM in the middle of its calls: it ends with exit
+     code 0, and no item stays running.
+  2. After that stop, a second start finishes the same run, and downstream
+     starts once.
+
+  Commit 14: progress and summary
+
+  3. The summary has the totals, the retries and the failures by reason.
+  4. The progress line shows the items by state, the calls in progress and the
+     estimated end.
+
+  Commit 15: README.md and DESIGN.md
+  - DESIGN.md covers every point in the brief, plus the ones we noted on the
+    way: pausing claims during an outage, retry-failed, the Postgres clock and
+    lock, and alerts from metrics.
+
+  Three choices to confirm
+
+  1. Run ids: demo-1, then demo-2 after the first one ends. The alternative is
+     to delete the old data on each start, but then a killed run couldn't
+     continue.
+  2. Log format: keep the current event key=value lines, with a time and level.
+     They are easy to read in a terminal and a log system can parse them. The
+     alternative is JSON lines, which are easier for machines and harder to read
+     in the demo.
+  3. The ai/ folder: you export the transcripts and write the five bullets,
+     because they must be your own view. I can list the places where I was
+     wrong, so that you can check them.
+
+  Do you approve the plan and these three choices?
+
+❯ 1. OK. After a kill, make run must continue the same run, not start a new
+  one.
+  2. OK, key=value.
+  3. Yes, list the places where you were wrong.
+
+● Starting with commit 13. I'll test the restart after both a SIGTERM and a hard
+  kill, because you want both to continue the same run.
+
+● Write(batch_runner/__main__.py)
+  ⎿  Wrote 109 lines to batch_runner/__main__.py
+       1 """The demo: requests a run of small items and works until downs
+         tream has the result.
+       2
+       3 Stop it at any moment and start it again: it continues the same
+         run.
+       4 """
+       5
+       6 import argparse
+       7 import logging
+       8 import signal
+     … +101 lines (ctrl+o to expand)
+
+● Write(tests/test_restart.py)
+  ⎿  Wrote 72 lines to tests/test_restart.py
+       1 """Stops the real program in the middle of a run and starts it a
+         gain."""
+       2
+       3 import json
+       4 import signal
+       5 import subprocess
+       6 import sys
+       7 import time
+       8 from pathlib import Path
+       9
+     … +63 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 13, the demo command, is ready for your review. All 75 tests pass (run
+  in three parts at the same time), and nothing from this step is committed yet.
+
+  What I tried
+
+  I ran the command behind make run in two temporary folders, but not yet
+  through make itself.
+
+  ┌─────────────────────────────────┬───────────────────────────────────────┐
+  │              Case               │                Result                 │
+  ├─────────────────────────────────┼───────────────────────────────────────┤
+  │ Full run of 1,000 items         │ 19 seconds, completed, 998 succeeded, │
+  │                                 │  2 failed with bad_input              │
+  ├─────────────────────────────────┼───────────────────────────────────────┤
+  │ Hard kill (SIGKILL) after about │ Continued demo-1, recovered 19 items, │
+  │  5 seconds, then started again  │  completed, downstream started once   │
+  └─────────────────────────────────┴───────────────────────────────────────┘
+
+  What changed
+
+  - main.py (batch-runner/batch_runner/__main__.py): the demo settings, and
+    SIGTERM and Ctrl+C connected to the drain. If a run isn't finished, it
+    continues that one. It requests a new run only when downstream has accepted
+    the last one.
+  - store.py (batch-runner/batch_runner/store.py): unfinished_runs and
+    count_runs.
+  - test_restart.py (batch-runner/tests/test_restart.py): starts the real
+    program, stops it with SIGTERM or SIGKILL while calls are in progress, and
+    starts it again. Both cases must continue the same run and start downstream
+    once.
+  - Makefile (batch-runner/Makefile): make run needs only Python 3.12, with no
+    installation. Its data goes to data/, which git ignores.
+
+  One exception to your rules
+
+  CLAUDE.md says tests don't really wait. The restart tests do, for a few
+  seconds, because they use real processes and a real 1-second lease. I'd keep
+  them: they're the only tests that prove the program itself survives a kill.
+  All the other recovery tests use a fake clock.
+
+  Your OK
+
+  Do you accept that exception, and can I commit this as Add make run with drain
+  on SIGTERM?
+
+  Next is commit 14: the progress line and the final summary.
+
+❯ OK
+
+● Write(batch_runner/report.py)
+  ⎿  Wrote 69 lines to batch_runner/report.py
+      1 """What a person or a log system sees: progress during a run, and
+         a summary at its end."""
+      2
+      3 import logging
+      4 from collections import Counter
+      5
+      6 from batch_runner.model import ItemState, RunState
+      7 from batch_runner.store import Store
+      8
+      9 logger = logging.getLogger(__name__)
+     … +60 lines (ctrl+o to expand)
+
+● Write(tests/test_report.py)
+  ⎿  Wrote 78 lines to tests/test_report.py
+      1 from pathlib import Path
+      2
+      3 import pytest
+      4
+      5 from batch_runner.finish import finalize_runs
+      6 from batch_runner.report import ProgressLog
+      7 from batch_runner.store import ClaimedItem, Store
+      8
+      9 NOW = 1_000.0
+     … +69 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 13 is in as 17259e5. Commit 14, progress and summary, is ready for your
+  review. All 79 tests pass (run in three parts at the same time), and nothing
+  from this step is committed yet.
+
+  This time I ran make run itself. It took 18 seconds, and a run now looks like
+  this (times and retry lines removed):
+
+  run_requested run=demo-1 items=1000
+  run_progress run=demo-1 pending=629 running=19 succeeded=351 failed=1
+  seconds_left=11
+  run_progress run=demo-1 pending=149 running=19 succeeded=830 failed=2
+  seconds_left=3
+  run_ended run=demo-1 status=completed total=1000 succeeded=998 failed=2
+  retries=38 failures=bad_input:2 duration_seconds=18
+  downstream_started run=demo-1 items=998 missing=2
+  downstream_notified run=demo-1 status=completed
+
+  What changed
+
+  - report.py (batch-runner/batch_runner/report.py): the progress line every 2
+    seconds, and the summary. running is also the number of API calls in
+    progress.
+  - finish.py (batch-runner/batch_runner/finish.py), store.py
+    (batch-runner/batch_runner/store.py) and main.py
+    (batch-runner/batch_runner/__main__.py): the summary is logged when a run
+    ends, with the two queries it needs. The demo turns on the progress line.
+  - test_report.py (batch-runner/tests/test_report.py): four tests for the
+    progress line, its interval, and the summary with and without failures.
+
+  Two details to know
+
+  - Time left: it uses only the speed since this process started. After a
+    restart, the time when nothing was running would make the estimate too long.
+  - Retries by reason: the summary gives only their total, because the database
+    keeps only the last reason. The reason for each retry is in its
+    attempt_failed line.
+
+  My test left a finished demo-1 in data/, which git ignores. Your next make run
+  will therefore start demo-2.
+
+  Your OK
+
+  Can I commit this as Log the progress and a summary of each run?
+
+  Next is commit 15: README.md and DESIGN.md. I'll also give you the list of
+  places where I was wrong.
+
+❯ Ok
+
+● Write(README.md)
+  ⎿  Wrote 56 lines to README.md
+      1 # batch-runner
+      2
+      3 Processes a large batch of items through a slow external API, and
+         tells the downstream
+      4 step when the run is finished. This is a first slice: the API and
+         the downstream step are
+      5 fake, and the state is in SQLite. [DESIGN.md](DESIGN.md) explains
+         the decisions.
+      6
+      7 ## Run it
+     … +49 lines (ctrl+o to expand)
+
+● Write(DESIGN.md)
+  ⎿  Wrote 57 lines to DESIGN.md
+       1 # Design
+       2
+       3 60,000 items at 190 calls at a time take about 14 hours if an it
+         em takes 160 seconds on
+       4 average, and 26 hours if every item takes 5 minutes. A run must
+         therefore survive deploys
+       5 and crashes. *Slice* marks what differs in this repository.
+       6
+       7 ## From request to downstream
+       8 A Kubernetes CronJob requests the run, and a Deployment runs the
+     … +50 lines (~3 KB) (ctrl+o to expand)
+  Ran 1 shell command (ctrl+o to expand)
+
+● Written for: the engineers who will review your take-home, in the case of
+  README.md (batch-runner/README.md) and DESIGN.md (batch-runner/DESIGN.md).
+
+  Commit 14 is in as 25ffec3, with all 79 tests passing. Both documents are
+  ready for your review and not committed. I followed the README's kill and
+  restart steps: make run continued demo-2, recovered 20 items and ended as
+  completed.
+
+  Check in DESIGN.md
+
+  - Length: 624 words. The limit is one page, and it may run slightly over with
+    normal margins. If so, I'd cut the "10 times more items" line first, because
+    it's an interview question anyway.
+  - Duration: it says 14 hours, not the 13 in CLAUDE.md, because we use 190
+    calls instead of 200.
+  - Your assumption: a run without items is an error.
+  - New alert: "notification not accepted". Without it, a downstream that is
+    down would only show up in the logs.
+
+  Where I was wrong
+
+  Check these before you use any in ai/:
+  1. The first design draft, also made with Claude, released items on SIGTERM
+     while their calls were still running, could lose the notification after a
+     crash, and gave a failed run no way forward.
+  2. The limit test proved nothing: it still passed when I removed the limit
+     (caught 0 of 5). The new version caught 5 of 5.
+  3. The lease renewal test hung instead of failing when I broke the renewal.
+  4. Test speed: my first fix for the slow tests hardly helped. The suite is
+     still slower than your "tests are fast" rule wants, mostly because of
+     SQLite's disk syncs.
+  5. The fake API timeout was equal to the shutdown grace period (330 s), so a
+     slow call could be killed just before it ended.
+  6. The storage plan forgot the input column.
+  7. The alert plan missed runs whose last items push them over 0.5%.
+
+  I found 2 to 7 myself, by breaking the code on purpose, measuring or
+  rereading. For the "what you checked yourself" bullet, use only checks you
+  did.
+
+  Your OK
+
+  1. Can I commit this as Add README and DESIGN?
+  2. Then retry-failed, or stop here? The commits run from 12:49 to 14:01, plus
+     the design time before them, so you're probably at 1.5 hours or more. I
+     recommend stopping: use the time left to read the code, and then export the
+     transcript. DESIGN.md already names retry-failed as the next step.
+
+❯ ok
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● The slice is finished and works from start to end. The README and DESIGN are
+  in as b9f05e5, all 79 tests pass, and the history has 21 small commits. I
+  stopped before retry-failed, as recommended.
+
+  What is left for you
+
+  1. Read the code. You want to explain it line by line, and store.py and
+     worker.py are where I'd expect most questions. Good ones to prepare:
+     - Why does the claim need a lock before its first read?
+     - Why does a lease check both the owner and the attempt number?
+     - Why is notified_at saved after the notification and not before?
+  2. Create the ai/ folder:
+     - Export this session with /export, and add the chat where you made the
+       first design draft, because the brief asks for the raw transcripts of
+       your sessions.
+     - Add a copy of CLAUDE.md, or point to the one in the root.
+     - Write your five bullets.
+  3. Check the transcripts for personal data before you commit them. This
+     session started in your home folder, so your username appears in many
+     paths, and notes from other projects were loaded at the start. The brief
+     says not to edit transcripts. If you find something you don't want to
+     share, ask your recruiter how to handle it.
+  4. Send it. The repository has no remote yet, so either push it or send a zip
+     that includes .git. A zip of the folder would also include .venv/, data/
+     and the PDF, so leave those out.
+
+  If they ask what you would do next
+
+  DESIGN.md has the order: retry-failed first, then pausing claims during an API
+  outage.
+
+  When your ai/ files are ready, I can check that nothing is missing and commit
+  them.
