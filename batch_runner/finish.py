@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile
 
 from batch_runner.downstream import Notification, Notifier
 from batch_runner.model import ItemState, RunState, final_run_state, is_over_failure_limit
+from batch_runner.report import log_summary
 from batch_runner.store import Store
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ def finalize_runs(store: Store, output_dir: Path, now: float) -> None:
     for run_id in store.runs_in_state(RunState.FINALIZING):
         # Again, because the last items can fail after the check above.
         _alert_over_limit(store, run_id, now)
-        _finalize(store, run_id, output_dir)
+        _finalize(store, run_id, output_dir, now)
 
 
 def _alert_over_limit(store: Store, run_id: str, now: float) -> None:
@@ -64,7 +65,7 @@ def _manifest_name(run_id: str) -> str:
     return f"{run_id}/manifest.json"
 
 
-def _finalize(store: Store, run_id: str, output_dir: Path) -> None:
+def _finalize(store: Store, run_id: str, output_dir: Path, now: float) -> None:
     counts = store.count_items(run_id)
     total = sum(counts.values())
     failed = counts[ItemState.FAILED]
@@ -95,9 +96,7 @@ def _finalize(store: Store, run_id: str, output_dir: Path) -> None:
     )
     # Last, so that a run with a final state always has its files.
     if store.end_run(run_id, state):
-        logger.info(
-            "run_ended run=%s status=%s total=%d failed=%d", run_id, state, total, failed
-        )
+        log_summary(store, run_id, now)
 
 
 def write_whole_file(path: Path, chunks: Iterable[str]) -> None:

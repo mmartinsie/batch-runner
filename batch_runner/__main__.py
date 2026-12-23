@@ -15,6 +15,7 @@ from types import FrameType
 from batch_runner.downstream import FakeDownstream, Notification
 from batch_runner.fake_api import FakeApi, FakeApiSettings
 from batch_runner.finish import finish_runs
+from batch_runner.report import ProgressLog
 from batch_runner.retry import RetryPolicy
 from batch_runner.store import Store
 from batch_runner.worker import WorkerSettings, run_worker
@@ -46,6 +47,7 @@ def main() -> None:
     store = Store(db_path)
     run_id = _continue_or_request_run(store, args.items)
     downstream = FakeDownstream(output_dir)
+    progress = ProgressLog(interval_seconds=2)
 
     def notify(notification: Notification) -> None:
         downstream.receive(notification)
@@ -53,6 +55,7 @@ def main() -> None:
             stop.set()
 
     def finish(store: Store, now: float) -> None:
+        progress.log(store, now)
         finish_runs(store, output_dir, notify, now)
 
     run_worker(

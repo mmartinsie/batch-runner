@@ -368,6 +368,20 @@ class Store:
             raise KeyError(f"run {run_id} does not exist")
         return RunState(row["state"])
 
+    def run_created_at(self, run_id: str) -> float:
+        row = self._db.execute(
+            "SELECT created_at FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"run {run_id} does not exist")
+        return row["created_at"]
+
+    def count_attempts(self, run_id: str) -> int:
+        row = self._db.execute(
+            "SELECT SUM(attempts) AS n FROM items WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return row["n"]
+
     def count_items(self, run_id: str) -> dict[ItemState, int]:
         """Return the number of items in each state, including the states with none."""
         counts = dict.fromkeys(ItemState, 0)
