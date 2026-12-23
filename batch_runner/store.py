@@ -302,6 +302,16 @@ class Store:
         )
         return cursor.rowcount == 1
 
+    def unfinished_runs(self) -> list[str]:
+        """Return the runs that downstream did not accept yet, the oldest first."""
+        rows = self._db.execute(
+            "SELECT run_id FROM runs WHERE notified_at IS NULL ORDER BY created_at"
+        )
+        return [row["run_id"] for row in rows]
+
+    def count_runs(self) -> int:
+        return self._db.execute("SELECT COUNT(*) AS n FROM runs").fetchone()["n"]
+
     def runs_to_notify(self) -> list[tuple[str, RunState]]:
         """Return (run_id, final state) of the runs that downstream did not accept yet."""
         rows = self._db.execute(
