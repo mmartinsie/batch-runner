@@ -1,5 +1,8 @@
 import logging
+from collections.abc import Callable
+from pathlib import Path
 from random import Random
+from threading import Barrier, Event, Lock
 
 import pytest
 
@@ -7,7 +10,7 @@ from batch_runner.model import ItemState
 from batch_runner.processing import BadInputError, Processor, TemporaryError
 from batch_runner.retry import RetryPolicy
 from batch_runner.store import ClaimedItem, ItemStatus, Store
-from batch_runner.worker import WorkerSettings, process_next
+from batch_runner.worker import WorkerSettings, process_next, run_worker
 
 NOW = 1_000.0
 SETTINGS = WorkerSettings(retry=RetryPolicy(max_attempts=3, first_delay_seconds=10))
@@ -105,3 +108,83 @@ def test_late_result_is_dropped_when_another_worker_has_the_item(
         ItemState.RUNNING, attempts=2, output=None, failure_reason="lease_expired"
     )
     assert "result_dropped" in caplog.text
+
+
+def run_slots(
+    open_store: Callable[[], Store],
+    processor: Processor,
+    stop: Event,
+    slots: int,
+    max_running: int = 200,
+) -> None:
+    settings = WorkerSettings(slots=slots, max_running=max_running, poll_seconds=0.001)
+    run_worker(open_store, processor, "w1", settings, lambda: NOW, Random(1), stop)
+
+
+def test_calls_in_progress_reach_the_limit_but_never_pass_it(
+    store: Store, db_path: Path
+) -> None:
+    store.create_run("r1", {str(n): "" for n in range(12)}, NOW)
+    stop = Event()
+    lock = Lock()
+    in_progress = most_in_progress = started = 0
+    three_calls = Barrier(3)
+    slot_refused = Event()
+
+    class WatchedStore(Store):
+        def claim_item(
+            self, worker_id: str, now: float, lease_seconds: float, max_running: int
+        ) -> ClaimedItem | None:
+            claim = super().claim_item(worker_id, now, lease_seconds, max_running)
+            if claim is None:
+                slot_refused.set()
+            return claim
+
+    def processor(item_input: str, key: str) -> str:
+        nonlocal in_progress, most_in_progress, started
+        with lock:
+            in_progress += 1
+            started += 1
+            most_in_progress = max(most_in_progress, in_progress)
+            if started == 12:
+                stop.set()
+        # Three calls must run at once, and they stay until a fourth slot was refused.
+        # Without a limit nobody is refused, and all eight slots get in.
+        three_calls.wait(timeout=10)
+        slot_refused.wait(timeout=2)
+        with lock:
+            in_progress -= 1
+        return "result"
+
+    run_slots(lambda: WatchedStore(db_path), processor, stop, slots=8, max_running=3)
+
+    assert most_in_progress == 3
+    assert store.count_items("r1")[ItemState.SUCCEEDED] == 12
+
+
+def test_drain_finishes_current_items_and_takes_no_new_ones(
+    store: Store, db_path: Path
+) -> None:
+    store.create_run("r1", {str(n): "" for n in range(5)}, NOW)
+    stop = Event()
+    # The stop request arrives when both slots are in the middle of a call.
+    both_calls = Barrier(2, action=stop.set)
+
+    def processor(item_input: str, key: str) -> str:
+        both_calls.wait(timeout=10)
+        return "result"
+
+    run_slots(lambda: Store(db_path), processor, stop, slots=2)
+
+    counts = store.count_items("r1")
+    assert counts[ItemState.SUCCEEDED] == 2
+    assert counts[ItemState.PENDING] == 3
+
+
+def test_broken_slot_stops_the_worker_with_an_error(caplog: pytest.LogCaptureFixture) -> None:
+    def open_store() -> Store:
+        raise OSError("disk is gone")
+
+    with pytest.raises(OSError, match="disk is gone"):
+        run_slots(open_store, lambda *_: "result", Event(), slots=2)
+    assert "slot_broken" in caplog.text

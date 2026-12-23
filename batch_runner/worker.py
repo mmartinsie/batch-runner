@@ -2,8 +2,10 @@
 
 import logging
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from random import Random
+from threading import Event
 
 from batch_runner.processing import BadInputError, Processor, TemporaryError
 from batch_runner.retry import RetryPolicy, next_attempt_at
@@ -16,11 +18,53 @@ Clock = Callable[[], float]
 
 @dataclass(frozen=True)
 class WorkerSettings:
+    slots: int = 20
+    # How long an idle slot waits before it looks for an item again.
+    poll_seconds: float = 1.0
     # A little under the API limit of 200: after a hard crash, the API may still be
     # running calls that we no longer count.
     max_running: int = 190
     lease_seconds: float = 120.0
     retry: RetryPolicy = field(default_factory=RetryPolicy)
+
+
+def run_worker(
+    open_store: Callable[[], Store],
+    processor: Processor,
+    worker_id: str,
+    settings: WorkerSettings,
+    clock: Clock,
+    rng: Random,
+    stop: Event,
+) -> None:
+    """Process items in parallel slots until `stop` is set, then drain.
+
+    Draining means that no slot takes a new item, and every slot finishes the one it has.
+    If a slot breaks, the worker drains and raises the error, so that the platform
+    restarts it. Otherwise it would go on with fewer slots and nobody would notice.
+    """
+
+    def run_slot(slot: int) -> None:
+        slot_id = f"{worker_id}-{slot}"
+        try:
+            store = open_store()
+            try:
+                while not stop.is_set():
+                    if not process_next(
+                        store, processor, slot_id, settings, clock, rng
+                    ):
+                        stop.wait(settings.poll_seconds)
+            finally:
+                store.close()
+        except Exception:
+            logger.exception("slot_broken slot=%s", slot_id)
+            stop.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=settings.slots) as pool:
+        futures = [pool.submit(run_slot, slot) for slot in range(settings.slots)]
+    for future in futures:
+        future.result()  # raises the error of a broken slot
 
 
 def process_next(
