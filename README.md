@@ -2,7 +2,7 @@
 
 Processes a large batch of items through a slow external API, and tells the downstream
 step when the run is finished. This is a first slice: the API and the downstream step are
-fake, and the state is in SQLite. [DESIGN.md](ai/DESIGN.md) explains the decisions.
+fake, and the state is in SQLite. [DESIGN.md](DESIGN.md) explains the decisions.
 
 ## Run it
 
