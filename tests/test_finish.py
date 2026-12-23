@@ -4,11 +4,16 @@ from pathlib import Path
 
 import pytest
 
-from batch_runner.finish import finalize_runs, manifest_path, write_whole_file
+from batch_runner.downstream import FakeDownstream, Notification
+from batch_runner.finish import finalize_runs, notify_runs, write_whole_file
 from batch_runner.model import RunState
 from batch_runner.store import Store
 
 NOW = 1_000.0
+
+
+def manifest_path(output_dir: Path, run_id: str) -> Path:
+    return output_dir / run_id / "manifest.json"
 
 
 def end_items(store: Store, succeeded: int, failed: int) -> None:
@@ -98,3 +103,101 @@ def test_interrupted_write_leaves_the_old_file_and_no_rest(tmp_path: Path) -> No
         write_whole_file(path, interrupted())
     assert path.read_text() == "old"
     assert list(path.parent.iterdir()) == [path]
+
+
+def test_downstream_is_told_only_when_the_manifest_exists(
+    store: Store, tmp_path: Path
+) -> None:
+    received = []
+
+    def notify(notification: Notification) -> None:
+        manifest = json.loads((tmp_path / notification.manifest).read_text())
+        received.append((notification.run_id, notification.status, manifest["status"]))
+
+    end_items(store, succeeded=1, failed=0)
+    store.start_finalizing("r1")
+    notify_runs(store, notify, NOW)
+    assert received == []
+
+    finalize_runs(store, tmp_path)
+    notify_runs(store, notify, NOW)
+    notify_runs(store, notify, NOW)
+    assert received == [("r1", RunState.COMPLETED, "completed")]
+
+
+def test_rejected_notification_is_sent_again_and_does_not_block_other_runs(
+    store: Store, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    end_items(store, succeeded=1, failed=0)
+    store.create_run("r2", {"a": ""}, NOW + 1)
+    item = store.claim_item("w1", NOW + 1, lease_seconds=120, max_running=200)
+    assert item is not None
+    store.save_success(item, "output")
+    finalize_runs(store, tmp_path)
+    accepted = []
+    rejections = 2
+
+    def notify(notification: Notification) -> None:
+        nonlocal rejections
+        if notification.run_id == "r1" and rejections > 0:
+            rejections -= 1
+            raise ConnectionError("downstream is not available")
+        accepted.append(notification.run_id)
+
+    for _ in range(4):
+        notify_runs(store, notify, NOW)
+    assert accepted == ["r2", "r1"]
+    assert caplog.text.count("notification_rejected run=r1") == 2
+
+
+def test_repeated_notification_starts_downstream_once(
+    store: Store, db_path: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class CrashingStore(Store):
+        def mark_notified(self, run_id: str, now: float) -> None:
+            raise OSError("crash")
+
+    caplog.set_level("INFO")
+    downstream = FakeDownstream(tmp_path)
+    end_items(store, succeeded=1, failed=0)
+    finalize_runs(store, tmp_path)
+    crashing = CrashingStore(db_path)
+    with pytest.raises(OSError, match="crash"):
+        notify_runs(crashing, downstream.receive, NOW)
+    crashing.close()
+
+    notify_runs(store, downstream.receive, NOW)
+    assert "downstream_ignored_duplicate" in caplog.text
+    assert downstream.started == ["r1"]
+    assert store.runs_to_notify() == []
+
+
+def test_downstream_does_not_start_when_the_status_is_failed(
+    store: Store, tmp_path: Path
+) -> None:
+    downstream = FakeDownstream(tmp_path)
+    end_items(store, succeeded=1, failed=1)
+    finalize_runs(store, tmp_path)
+    notify_runs(store, downstream.receive, NOW)
+
+    assert downstream.started == []
+    assert store.runs_to_notify() == []  # it was told, and it accepted
+
+
+def test_stop_between_manifest_and_notification_continues_after_a_restart(
+    db_path: Path, tmp_path: Path
+) -> None:
+    downstream = FakeDownstream(tmp_path)
+    before = Store(db_path)
+    end_items(before, succeeded=1, failed=0)
+    finalize_runs(before, tmp_path)
+    before.close()
+    assert manifest_path(tmp_path, "r1").exists()
+    assert downstream.started == []
+
+    after = Store(db_path)
+    finalize_runs(after, tmp_path)
+    notify_runs(after, downstream.receive, NOW)
+    assert downstream.started == ["r1"]
+    assert after.runs_to_notify() == []
+    after.close()

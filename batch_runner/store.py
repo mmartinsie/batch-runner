@@ -293,6 +293,20 @@ class Store:
         )
         return [row["run_id"] for row in rows]
 
+    def runs_to_notify(self) -> list[tuple[str, RunState]]:
+        """Return (run_id, final state) of the runs that downstream did not accept yet."""
+        rows = self._db.execute(
+            "SELECT run_id, state FROM runs WHERE state IN (?, ?)"
+            " AND notified_at IS NULL ORDER BY created_at",
+            (RunState.COMPLETED, RunState.FAILED),
+        )
+        return [(row["run_id"], RunState(row["state"])) for row in rows]
+
+    def mark_notified(self, run_id: str, now: float) -> None:
+        self._db.execute(
+            "UPDATE runs SET notified_at = ? WHERE run_id = ?", (now, run_id)
+        )
+
     def outputs(self, run_id: str) -> Iterator[tuple[str, str]]:
         """Return (item_id, output) one by one, because all of them can be a lot."""
         rows = self._db.execute(

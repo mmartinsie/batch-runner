@@ -1,4 +1,4 @@
-"""The end of a run: writes the outputs and the manifest, and sets the final state.
+"""The end of a run: writes the outputs and the manifest, and tells downstream.
 
 Every step is safe to repeat, because a worker can stop between any two of them. Two
 workers can also do the same step at the same time: they write the same content.
@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from batch_runner.downstream import Notification, Notifier
 from batch_runner.model import ItemState, RunState, final_run_state
 from batch_runner.store import Store
 
@@ -24,8 +25,24 @@ def finalize_runs(store: Store, output_dir: Path) -> None:
         _finalize(store, run_id, output_dir)
 
 
-def manifest_path(output_dir: Path, run_id: str) -> Path:
-    return output_dir / run_id / "manifest.json"
+def notify_runs(store: Store, notify: Notifier, now: float) -> None:
+    """Tell downstream about every ended run that it did not accept yet."""
+    for run_id, state in store.runs_to_notify():
+        try:
+            notify(Notification(run_id, state, manifest=_manifest_name(run_id)))
+        except Exception:
+            # Not raised: the run stays in the list, so the next pass tries again, and
+            # one rejected run does not hold back the others.
+            logger.exception("notification_rejected run=%s", run_id)
+            continue
+        # After the call, not before. A crash between the two sends the notification
+        # twice, which downstream can ignore. The other order could lose it.
+        store.mark_notified(run_id, now)
+        logger.info("downstream_notified run=%s status=%s", run_id, state)
+
+
+def _manifest_name(run_id: str) -> str:
+    return f"{run_id}/manifest.json"
 
 
 def _finalize(store: Store, run_id: str, output_dir: Path) -> None:
@@ -55,7 +72,7 @@ def _finalize(store: Store, run_id: str, output_dir: Path) -> None:
         ],
     }
     write_whole_file(
-        manifest_path(output_dir, run_id), [json.dumps(manifest, indent=2) + "\n"]
+        output_dir / _manifest_name(run_id), [json.dumps(manifest, indent=2) + "\n"]
     )
     # Last, so that a run with a final state always has its files.
     if store.end_run(run_id, state):
