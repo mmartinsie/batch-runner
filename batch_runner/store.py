@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS runs (
     run_id      TEXT PRIMARY KEY,
     state       TEXT NOT NULL,
     created_at  REAL NOT NULL,
+    alerted_at  REAL,
     notified_at REAL
 );
 CREATE TABLE IF NOT EXISTS items (
@@ -292,6 +293,14 @@ class Store:
             "SELECT run_id FROM runs WHERE state = ? ORDER BY created_at", (state,)
         )
         return [row["run_id"] for row in rows]
+
+    def mark_alerted(self, run_id: str, now: float) -> bool:
+        """Return True only for the first caller, so that a run alerts once."""
+        cursor = self._db.execute(
+            "UPDATE runs SET alerted_at = ? WHERE run_id = ? AND alerted_at IS NULL",
+            (now, run_id),
+        )
+        return cursor.rowcount == 1
 
     def runs_to_notify(self) -> list[tuple[str, RunState]]:
         """Return (run_id, final state) of the runs that downstream did not accept yet."""

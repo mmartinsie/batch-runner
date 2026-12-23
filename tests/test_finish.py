@@ -38,7 +38,7 @@ def test_run_ends_with_outputs_and_manifest(
     store: Store, tmp_path: Path, failed: int, expected: RunState
 ) -> None:
     end_items(store, succeeded=200 - failed, failed=failed)
-    finalize_runs(store, tmp_path)
+    finalize_runs(store, tmp_path, NOW)
 
     assert store.run_state("r1") is expected
     manifest = json.loads(manifest_path(tmp_path, "r1").read_text())
@@ -65,7 +65,7 @@ def test_run_with_open_items_is_left_alone(store: Store, tmp_path: Path) -> None
     item = store.claim_item("w1", NOW, lease_seconds=120, max_running=200)
     assert item is not None
     store.save_success(item, "output")
-    finalize_runs(store, tmp_path)
+    finalize_runs(store, tmp_path, NOW)
 
     assert store.run_state("r1") is RunState.RUNNING
     assert not manifest_path(tmp_path, "r1").exists()
@@ -81,12 +81,12 @@ def test_crash_before_the_final_state_is_repaired_by_the_next_pass(
     end_items(store, succeeded=2, failed=1)
     crashing = CrashingStore(db_path)
     with pytest.raises(OSError, match="crash"):
-        finalize_runs(crashing, tmp_path)
+        finalize_runs(crashing, tmp_path, NOW)
     crashing.close()
     assert store.run_state("r1") is RunState.FINALIZING
     first_manifest = manifest_path(tmp_path, "r1").read_bytes()
 
-    finalize_runs(store, tmp_path)
+    finalize_runs(store, tmp_path, NOW)
     assert store.run_state("r1") is RunState.FAILED
     assert manifest_path(tmp_path, "r1").read_bytes() == first_manifest
 
@@ -119,7 +119,7 @@ def test_downstream_is_told_only_when_the_manifest_exists(
     notify_runs(store, notify, NOW)
     assert received == []
 
-    finalize_runs(store, tmp_path)
+    finalize_runs(store, tmp_path, NOW)
     notify_runs(store, notify, NOW)
     notify_runs(store, notify, NOW)
     assert received == [("r1", RunState.COMPLETED, "completed")]
@@ -133,7 +133,7 @@ def test_rejected_notification_is_sent_again_and_does_not_block_other_runs(
     item = store.claim_item("w1", NOW + 1, lease_seconds=120, max_running=200)
     assert item is not None
     store.save_success(item, "output")
-    finalize_runs(store, tmp_path)
+    finalize_runs(store, tmp_path, NOW)
     accepted = []
     rejections = 2
 
@@ -160,7 +160,7 @@ def test_repeated_notification_starts_downstream_once(
     caplog.set_level("INFO")
     downstream = FakeDownstream(tmp_path)
     end_items(store, succeeded=1, failed=0)
-    finalize_runs(store, tmp_path)
+    finalize_runs(store, tmp_path, NOW)
     crashing = CrashingStore(db_path)
     with pytest.raises(OSError, match="crash"):
         notify_runs(crashing, downstream.receive, NOW)
@@ -177,7 +177,7 @@ def test_downstream_does_not_start_when_the_status_is_failed(
 ) -> None:
     downstream = FakeDownstream(tmp_path)
     end_items(store, succeeded=1, failed=1)
-    finalize_runs(store, tmp_path)
+    finalize_runs(store, tmp_path, NOW)
     notify_runs(store, downstream.receive, NOW)
 
     assert downstream.started == []
@@ -190,14 +190,47 @@ def test_stop_between_manifest_and_notification_continues_after_a_restart(
     downstream = FakeDownstream(tmp_path)
     before = Store(db_path)
     end_items(before, succeeded=1, failed=0)
-    finalize_runs(before, tmp_path)
+    finalize_runs(before, tmp_path, NOW)
     before.close()
     assert manifest_path(tmp_path, "r1").exists()
     assert downstream.started == []
 
     after = Store(db_path)
-    finalize_runs(after, tmp_path)
+    finalize_runs(after, tmp_path, NOW)
     notify_runs(after, downstream.receive, NOW)
     assert downstream.started == ["r1"]
     assert after.runs_to_notify() == []
     after.close()
+
+
+def fail_next(store: Store) -> None:
+    item = store.claim_item("w1", NOW, lease_seconds=120, max_running=200)
+    assert item is not None
+    store.mark_failed(item, "bad_input")
+
+
+def test_alert_comes_once_and_the_run_goes_on(
+    store: Store, db_path: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store.create_run("r1", {str(n): "" for n in range(200)}, NOW)
+    fail_next(store)
+    finalize_runs(store, tmp_path, NOW)
+    assert "failure_limit_passed" not in caplog.text  # exactly 0.5%
+
+    fail_next(store)
+    other_worker = Store(db_path)
+    for each in (store, other_worker, store):
+        finalize_runs(each, tmp_path, NOW)
+    other_worker.close()
+    assert caplog.text.count("failure_limit_passed run=r1 total=200 failed=2") == 1
+    assert store.run_state("r1") is RunState.RUNNING
+    assert store.claim_item("w1", NOW, lease_seconds=120, max_running=200) is not None
+
+
+def test_alert_comes_also_when_the_last_items_pass_the_limit(
+    store: Store, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    end_items(store, succeeded=1, failed=1)
+    store.start_finalizing("r1")  # by another worker, before this pass
+    finalize_runs(store, tmp_path, NOW)
+    assert caplog.text.count("failure_limit_passed") == 1

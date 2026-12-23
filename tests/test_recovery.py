@@ -149,7 +149,9 @@ def run_one_slot(
     stop: Event,
     clock: Clock = lambda: NOW,
 ) -> None:
-    run_worker(open_store, processor, "w1", ONE_SLOT, clock, Random(1), stop)
+    run_worker(
+        open_store, processor, lambda *_: None, "w1", ONE_SLOT, clock, Random(1), stop
+    )
 
 
 @pytest.mark.parametrize("draining", [False, True], ids=["normal", "draining"])

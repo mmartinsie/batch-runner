@@ -118,7 +118,16 @@ def run_slots(
     max_running: int = 200,
 ) -> None:
     settings = WorkerSettings(slots=slots, max_running=max_running, poll_seconds=0.001)
-    run_worker(open_store, processor, "w1", settings, lambda: NOW, Random(1), stop)
+    run_worker(
+        open_store,
+        processor,
+        lambda *_: None,
+        "w1",
+        settings,
+        lambda: NOW,
+        Random(1),
+        stop,
+    )
 
 
 def test_calls_in_progress_reach_the_limit_but_never_pass_it(
@@ -191,3 +200,21 @@ def test_broken_slot_stops_the_worker_with_an_error(
     with pytest.raises(OSError, match="disk is gone"):
         run_slots(lambda: BrokenStore(db_path), lambda *_: "result", Event(), slots=2)
     assert "thread_broken" in caplog.text
+
+
+def test_broken_finisher_stops_the_worker_with_an_error(db_path: Path) -> None:
+    def broken(store: Store, now: float) -> None:
+        raise OSError("disk is full")
+
+    settings = WorkerSettings(slots=1, poll_seconds=0.001)
+    with pytest.raises(OSError, match="disk is full"):
+        run_worker(
+            lambda: Store(db_path),
+            lambda *_: "",
+            broken,
+            "w1",
+            settings,
+            lambda: NOW,
+            Random(1),
+            Event(),
+        )

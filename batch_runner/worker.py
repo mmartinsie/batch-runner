@@ -31,12 +31,14 @@ class WorkerSettings:
     lease_seconds: float = 120.0
     # A lease survives three missed heartbeats.
     heartbeat_seconds: float = 30.0
+    finish_seconds: float = 5.0
     retry: RetryPolicy = field(default_factory=RetryPolicy)
 
 
 def run_worker(
     open_store: Callable[[], Store],
     processor: Processor,
+    finish: Callable[[Store, float], None],
     worker_name: str,
     settings: WorkerSettings,
     clock: Clock,
@@ -44,6 +46,9 @@ def run_worker(
     stop: Event,
 ) -> None:
     """Process items in parallel slots until `stop` is set, then drain.
+
+    `finish` is called again and again with the current time, to end the runs that have
+    no items left.
 
     Draining means that no slot takes a new item, and every slot finishes the one it has.
     If a thread breaks, the worker drains and raises the error, so that the platform
@@ -67,6 +72,12 @@ def run_worker(
             if slots_ended.wait(settings.heartbeat_seconds):
                 return
 
+    def run_finisher(store: Store) -> None:
+        # Not part of the heartbeat: a slow downstream must not delay the renewals.
+        while not stop.is_set():
+            finish(store, clock())
+            stop.wait(settings.finish_seconds)
+
     def run_thread(thread_name: str, work: Callable[[Store], None]) -> None:
         try:
             with closing(open_store()) as store:
@@ -76,8 +87,9 @@ def run_worker(
             stop.set()
             raise
 
-    with ThreadPoolExecutor(max_workers=settings.slots + 1) as pool:
+    with ThreadPoolExecutor(max_workers=settings.slots + 2) as pool:
         heartbeat = pool.submit(run_thread, f"{worker_id}-heartbeat", run_heartbeat)
+        finisher = pool.submit(run_thread, f"{worker_id}-finisher", run_finisher)
         slots = [
             pool.submit(run_thread, slot_id, partial(run_slot, slot_id=slot_id))
             for slot_id in slot_ids
@@ -88,7 +100,7 @@ def run_worker(
             # Also after an interruption such as Ctrl+C. Otherwise the threads never end.
             stop.set()
             slots_ended.set()
-    for future in (heartbeat, *slots):
+    for future in (heartbeat, finisher, *slots):
         future.result()  # raises the error of a broken thread
 
 

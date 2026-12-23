@@ -11,18 +11,37 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from batch_runner.downstream import Notification, Notifier
-from batch_runner.model import ItemState, RunState, final_run_state
+from batch_runner.model import ItemState, RunState, final_run_state, is_over_failure_limit
 from batch_runner.store import Store
 
 logger = logging.getLogger(__name__)
 
 
-def finalize_runs(store: Store, output_dir: Path) -> None:
+def finish_runs(store: Store, output_dir: Path, notify: Notifier, now: float) -> None:
+    """One pass of the finisher over all the runs."""
+    finalize_runs(store, output_dir, now)
+    notify_runs(store, notify, now)
+
+
+def finalize_runs(store: Store, output_dir: Path, now: float) -> None:
     for run_id in store.runs_in_state(RunState.RUNNING):
+        _alert_over_limit(store, run_id, now)
         store.start_finalizing(run_id)
     # Includes the runs that another worker left in the middle of this step.
     for run_id in store.runs_in_state(RunState.FINALIZING):
+        # Again, because the last items can fail after the check above.
+        _alert_over_limit(store, run_id, now)
         _finalize(store, run_id, output_dir)
+
+
+def _alert_over_limit(store: Store, run_id: str, now: float) -> None:
+    counts = store.count_items(run_id)
+    total, failed = sum(counts.values()), counts[ItemState.FAILED]
+    if is_over_failure_limit(total, failed) and store.mark_alerted(run_id, now):
+        # A crash before this line loses the alert. In production it comes from metrics.
+        logger.error(
+            "failure_limit_passed run=%s total=%d failed=%d", run_id, total, failed
+        )
 
 
 def notify_runs(store: Store, notify: Notifier, now: float) -> None:
