@@ -1,3 +1,4 @@
+import shutil
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,9 +12,17 @@ from batch_runner.store import ClaimedItem, RunConflict, Store
 NOW = 1_000.0
 
 
+@pytest.fixture(scope="session")
+def empty_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("template") / "empty.db"
+    Store(path).close()
+    return path
+
+
 @pytest.fixture
-def db_path(tmp_path: Path) -> Path:
-    return tmp_path / "test.db"
+def db_path(tmp_path: Path, empty_db: Path) -> Path:
+    # Creating a database waits for the disk, and copying one does not.
+    return Path(shutil.copy(empty_db, tmp_path / "test.db"))
 
 
 @pytest.fixture
