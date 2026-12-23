@@ -279,6 +279,39 @@ class Store:
         )
         return cursor.rowcount == 1
 
+    def end_run(self, run_id: str, state: RunState) -> bool:
+        """Set the final state. Return False if another worker already did it."""
+        cursor = self._db.execute(
+            "UPDATE runs SET state = ? WHERE run_id = ? AND state = ?",
+            (state, run_id, RunState.FINALIZING),
+        )
+        return cursor.rowcount == 1
+
+    def runs_in_state(self, state: RunState) -> list[str]:
+        rows = self._db.execute(
+            "SELECT run_id FROM runs WHERE state = ? ORDER BY created_at", (state,)
+        )
+        return [row["run_id"] for row in rows]
+
+    def outputs(self, run_id: str) -> Iterator[tuple[str, str]]:
+        """Return (item_id, output) one by one, because all of them can be a lot."""
+        rows = self._db.execute(
+            "SELECT item_id, output FROM items WHERE run_id = ? AND state = ?"
+            " ORDER BY item_id",
+            (run_id, ItemState.SUCCEEDED),
+        )
+        for row in rows:
+            yield row["item_id"], row["output"]
+
+    def failed_items(self, run_id: str) -> list[tuple[str, str]]:
+        """Return (item_id, reason) of every failed item."""
+        rows = self._db.execute(
+            "SELECT item_id, failure_reason FROM items WHERE run_id = ? AND state = ?"
+            " ORDER BY item_id",
+            (run_id, ItemState.FAILED),
+        )
+        return [(row["item_id"], row["failure_reason"]) for row in rows]
+
     def item_status(self, run_id: str, item_id: str) -> ItemStatus:
         row = self._db.execute(
             "SELECT state, attempts, output, failure_reason FROM items"
