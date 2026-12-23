@@ -57,6 +57,14 @@ class ClaimedItem:
 
 
 @dataclass(frozen=True)
+class RecoveredItem:
+    run_id: str
+    item_id: str
+    attempt: int
+    state: ItemState
+
+
+@dataclass(frozen=True)
 class ItemStatus:
     state: ItemState
     attempts: int
@@ -206,6 +214,39 @@ class Store:
                 f"{claim.worker_id} lost {claim.run_id}/{claim.item_id}"
                 f" (attempt {claim.attempt})"
             )
+
+    def recover_expired(self, now: float, max_attempts: int) -> list[RecoveredItem]:
+        """Take the items with an expired lease away from their workers.
+
+        They can run again at once: we only need the result, and the idempotency key
+        covers an old call that is still in progress. On the last attempt the item fails,
+        so that an item that always kills its worker cannot block the run.
+        """
+        # One statement, so that two workers never recover the same item.
+        rows = self._db.execute(
+            "UPDATE items SET state = CASE WHEN attempts >= ? THEN ? ELSE ? END,"
+            " failure_reason = 'lease_expired', next_attempt_at = ?,"
+            " lease_owner = NULL, lease_expires_at = NULL"
+            " WHERE state = ? AND lease_expires_at <= ?"
+            " RETURNING run_id, item_id, attempts, state",
+            (
+                max_attempts,
+                ItemState.FAILED,
+                ItemState.PENDING,
+                now,
+                ItemState.RUNNING,
+                now,
+            ),
+        ).fetchall()
+        return [
+            RecoveredItem(
+                run_id=row["run_id"],
+                item_id=row["item_id"],
+                attempt=row["attempts"],
+                state=ItemState(row["state"]),
+            )
+            for row in rows
+        ]
 
     def start_finalizing(self, run_id: str) -> bool:
         """Move the run to finalizing if all its items ended. Return True if it moved."""
